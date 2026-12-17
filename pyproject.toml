@@ -37,7 +37,7 @@ dev = [
     "pytest==9.1.1",
 ]
 sd = [
-    "opencv-python-headless==5.0.0.93",
+    "opencv-python-headless==5.1.0.95",
     "PyWavelets==1.10.0",
 ]
 
