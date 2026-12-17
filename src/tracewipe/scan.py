@@ -21,6 +21,9 @@ TOTALS = {"findings": "with findings", "none": "with nothing found",
 
 def walk(path: Path, recursive: bool, skip: Path | None) -> Iterator[Path]:
     if path.is_file():
+        if skip and skip in path.resolve().parents:
+            print(f"[skipped] {path}: inside the output folder")
+            return
         yield path
         return
     found = path.rglob("*") if recursive else path.iterdir()

@@ -132,6 +132,22 @@ def test_clean_skips_its_own_output_folder(
         "a.clean-1.txt", "a.clean.txt"]
 
 
+def test_clean_skips_a_named_file_in_its_output_folder(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "a.txt").write_text("x​y", encoding="utf-8")
+    out_dir = tmp_path / "output"
+    assert run([str(tmp_path), "--clean", "-o", str(out_dir)],
+               monkeypatch) == 0
+    capsys.readouterr()
+    copy = out_dir / "a.clean.txt"
+    assert run([str(copy), "--clean", "-o", str(out_dir)],
+               monkeypatch) == 0
+    out = capsys.readouterr().out
+    assert f"[skipped] {copy}: inside the output folder" in out
+    assert sorted(p.name for p in out_dir.iterdir()) == ["a.clean.txt"]
+
+
 def test_output_requires_clean(tmp_path: Path,
                                monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(SystemExit) as e:

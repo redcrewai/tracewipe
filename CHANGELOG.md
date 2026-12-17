@@ -2,6 +2,12 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- `tracewipe-scan --clean` no longer cleans a file inside the output folder when that file is named directly. It is skipped and listed with the reason.
+
 ## [1.0.0] - 2026-12-17
 
 ### Added
@@ -16,4 +22,5 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - Optional Stable Diffusion watermark decoding and SynthID scoring.
 - A user guide in `docs/`.
 
+[Unreleased]: https://github.com/redcrewai/tracewipe/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/redcrewai/tracewipe/releases/tag/v1.0.0

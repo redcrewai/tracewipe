@@ -138,7 +138,7 @@ Each file gets a line that starts with its result, followed by the items found o
 Scanned 2 files: 2 with findings.
 ```
 
-Cleaned copies are saved side by side in the output folder as `<name>.clean.<ext>`, with a number added if that name is taken, so files with the same name in different folders do not replace each other. With `--clean`, files inside the output folder are not scanned, so running the command again does not clean the copies. Without `--clean`, they are scanned like any other file.
+Cleaned copies are saved side by side in the output folder as `<name>.clean.<ext>`, with a number added if that name is taken, so files with the same name in different folders do not replace each other. With `--clean`, files inside the output folder are not scanned, so running the command again does not clean the copies. A file inside the output folder that you name directly is skipped too, and listed with the reason. Without `--clean`, they are scanned like any other file.
 
 | Exit code | Meaning |
 | --- | --- |
