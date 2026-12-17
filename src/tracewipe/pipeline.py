@@ -1,0 +1,565 @@
+import atexit
+import hashlib
+import importlib
+import io
+import os
+import re
+import shutil
+import stat
+import tempfile
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import ModuleType
+from typing import Any, BinaryIO
+from PIL import Image, ImageOps
+from tracewipe import clean_image, containers, detect, documents, svg
+
+MAX_UPLOAD = 100 * 1024 * 1024
+MAX_TEXT = 2_000_000
+PREVIEW_SIZE = 1600
+RETENTION_SECONDS = 3600
+WORK_PREFIX = "tracewipe-"
+LOCK_NAME = ".lock"
+LOCK_GRACE_SECONDS = 60
+PRUNE_INTERVAL_SECONDS = 300
+TEXT_EXT = {".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".xml",
+            ".html", ".htm", ".log", ".srt", ".vtt", ".yaml", ".yml",
+            ".ini", ".tex", ".rst"}
+OFFICE_EXT = {"Word document": ".docx", "Excel workbook": ".xlsx",
+              "PowerPoint presentation": ".pptx"}
+LIMITS = {
+    "image": "Invisible watermarks embedded in the pixels (SynthID, "
+             "Digimarc, StegaStamp, Tree-Ring) cannot be detected or removed "
+             "here. The perceptual hash stays the same by design, because "
+             "it matches any close copy.",
+    "pdf": "The visible content, text, fonts and attachments are not "
+           "changed. Embedded images are not re-encoded; only their "
+           "metadata segments are removed. Digital signatures are "
+           "removed, so the copy is not signed.",
+    "office": "The document's text, comments and tracked changes are kept, "
+              "with their authors anonymized. Paragraph IDs (w14:paraId) "
+              "are not changed. Sensitivity labels are kept, and digital "
+              "signatures are removed.",
+    "svg": "The drawing, titles, descriptions and linked files are not "
+           "changed or checked. Comments without AI markers and editor data, "
+           "such as Inkscape settings, are kept and reported as still "
+           "present. SVG images embedded in the drawing are reported as "
+           "not checked.",
+    "text": "Character-level cleaning cannot detect or remove statistical "
+            "watermarks that are built into word choice.",
+}
+
+_LOCKS = importlib.import_module("msvcrt" if os.name == "nt" else "fcntl")
+
+
+class InputError(ValueError):
+    pass
+
+
+@dataclass
+class Engine:
+    output_dir: Path
+    repo: ModuleType | None
+    repo_info: str
+    work_dir: Path
+    lock: BinaryIO | None = None
+    stop: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass
+class Result:
+    name: str
+    kind: str
+    label: str
+    input_bytes: int
+    output_bytes: int
+    changed: bool
+    saved: Path
+    download: Path
+    before: list[str]
+    after: list[str]
+    notes: list[str]
+    layers: list[tuple[str, bool]]
+    facts: list[tuple[str, str, str]]
+    elapsed_ms: int
+    unchecked: list[str] = field(default_factory=list)
+    preview: tuple[Path, Path] | None = None
+    segments: list[dict[str, str]] | None = None
+    cleaned_text: str | None = None
+
+    @property
+    def removed(self) -> list[str]:
+        return [line for line in self.before if line not in self.after]
+
+    @property
+    def status(self) -> str:
+        if self.after:
+            return "residual"
+        if self.unchecked:
+            return "partial"
+        return "clean"
+
+    @property
+    def clean(self) -> bool:
+        return self.status == "clean"
+
+    @property
+    def limits(self) -> str:
+        return LIMITS[self.kind]
+
+
+def _expired(path: Path, now: float) -> bool:
+    try:
+        return now - path.stat().st_mtime > RETENTION_SECONDS
+    except OSError:
+        return False
+
+
+def try_lock(path: Path) -> BinaryIO | None:
+    flags = (os.O_RDWR | os.O_CREAT | os.O_APPEND
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    handle = os.fdopen(os.open(path, flags, 0o600), "a+b")
+    try:
+        if os.name == "nt":
+            handle.seek(0)
+            _LOCKS.locking(handle.fileno(), _LOCKS.LK_NBLCK, 1)
+        else:
+            _LOCKS.flock(handle.fileno(), _LOCKS.LOCK_EX | _LOCKS.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def _own_dir(path: Path) -> bool:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    return not hasattr(os, "getuid") or info.st_uid == os.getuid()
+
+
+def remove_stale_work_dirs() -> None:
+    now = time.time()
+    for path in Path(tempfile.gettempdir()).glob(f"{WORK_PREFIX}*"):
+        lock_file = path / LOCK_NAME
+        try:
+            if (not _own_dir(path) or lock_file.is_symlink()
+                    or not lock_file.is_file()):
+                continue
+            if now - lock_file.stat().st_mtime < LOCK_GRACE_SECONDS:
+                continue
+            handle = try_lock(lock_file)
+        except OSError:
+            continue
+        if handle is None:
+            continue
+        handle.close()
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def prune_jobs(engine: Engine) -> None:
+    now = time.time()
+    if not engine.work_dir.is_dir():
+        return
+    for job in engine.work_dir.iterdir():
+        if job.is_dir() and _expired(job, now):
+            shutil.rmtree(job, ignore_errors=True)
+
+
+def start_pruning(engine: Engine) -> threading.Thread:
+    def loop() -> None:
+        while not engine.stop.wait(PRUNE_INTERVAL_SECONDS):
+            prune_jobs(engine)
+
+    thread = threading.Thread(target=loop, name="tracewipe-prune",
+                              daemon=True)
+    thread.start()
+    return thread
+
+
+def close_engine(engine: Engine) -> None:
+    engine.stop.set()
+    if engine.lock is not None:
+        engine.lock.close()
+        engine.lock = None
+    shutil.rmtree(engine.work_dir, ignore_errors=True)
+
+
+def load_engine(output_dir: Path, repo_arg: str | None) -> Engine:
+    remove_stale_work_dirs()
+    repo, info = detect.load_repo(repo_arg)
+    work_dir = Path(tempfile.mkdtemp(prefix=WORK_PREFIX))
+    engine = Engine(output_dir=output_dir.resolve(), repo=repo,
+                    repo_info=info, work_dir=work_dir,
+                    lock=try_lock(work_dir / LOCK_NAME))
+    atexit.register(close_engine, engine)
+    return engine
+
+
+def set_output_dir(engine: Engine, value: str) -> Path:
+    if not value.strip():
+        raise InputError("Enter a folder path")
+    path = Path(value.strip()).expanduser().resolve()
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=path):
+            pass
+    except OSError as e:
+        raise InputError(f"Cannot save to {path}: "
+                         f"{e.strerror or e}") from e
+    engine.output_dir = path
+    return path
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def safe_stem(name: str) -> str:
+    base = re.split(r"[\\/]", name)[-1]
+    stem = base.rsplit(".", 1)[0] if "." in base else base
+    stem = re.sub(r"[^\w.-]+", "_", stem).strip("._")[:80]
+    return stem or "file"
+
+
+def safe_suffix(name: str) -> str:
+    m = re.search(r"(\.[A-Za-z0-9]{1,8})$", name)
+    return m.group(1).lower() if m else ""
+
+
+def save_output(engine: Engine, stem: str, ext: str, src: Path) -> Path:
+    engine.output_dir.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".tracewipe-", suffix=ext,
+                                dir=engine.output_dir)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as f, src.open("rb") as g:
+            shutil.copyfileobj(g, f)
+        return clean_image.publish_unique(tmp, engine.output_dir, stem, ext)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def detect_kind(data: bytes, name: str) -> str:
+    head = data[:8192]
+    if head.startswith(b"%PDF-"):
+        return "pdf"
+    suffix = safe_suffix(name)
+    if svg.is_svg(data) and (suffix not in TEXT_EXT - {".xml"}
+                             or svg.is_valid(data)):
+        return "svg"
+    if head.startswith(b"\xd0\xcf\x11\xe0"):
+        raise InputError(
+            "Legacy (.doc/.xls/.ppt) or password-protected Office files are "
+            "not supported. Save as .docx/.xlsx/.pptx first.")
+    if head.startswith(b"PK\x03\x04"):
+        try:
+            documents.office_label(data)
+        except ValueError as e:
+            raise InputError(
+                f"Only Office ZIP documents are supported: {e}") from e
+        return "office"
+    try:
+        with Image.open(io.BytesIO(data)):
+            return "image"
+    except Image.DecompressionBombError as e:
+        raise InputError(f"Image has too many pixels: {e}") from e
+    except (OSError, ValueError, SyntaxError, EOFError):
+        pass
+    if suffix == ".svg":
+        return "svg"
+    if suffix in TEXT_EXT or data.startswith(
+            (b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
+        return "text"
+    if b"\x00" not in head:
+        try:
+            data.decode("utf-8")
+            return "text"
+        except UnicodeDecodeError:
+            pass
+    raise InputError(
+        "Unsupported file type. Supported: images (JPEG, PNG, WebP, GIF, "
+        "TIFF, BMP, ...), PDF, Word/Excel/PowerPoint (.docx, .xlsx, .pptx) "
+        "and plain-text files.")
+
+
+def make_preview(src: Path, dst_stem: Path, transpose: bool) -> Path:
+    with Image.open(src) as im:
+        frame = ImageOps.exif_transpose(im) if transpose else im.copy()
+    frame = clean_image.to_srgb(clean_image.with_alpha(frame))
+    frame.thumbnail((PREVIEW_SIZE, PREVIEW_SIZE))
+    if frame.mode in ("RGBA", "LA", "PA"):
+        path = dst_stem.with_suffix(".png")
+        frame.convert("RGBA").save(path, "PNG")
+    else:
+        path = dst_stem.with_suffix(".jpg")
+        frame.convert("RGB").save(path, "JPEG", quality=90)
+    return path
+
+
+def image_facts(rep: dict[str, Any]) -> dict[str, str]:
+    im, px = rep["image"], rep["pixels"]
+    meta, st = rep["metadata"], rep["structure"]
+    frames = f", {im['frames']} frames" if im["frames"] > 1 else ""
+    icc = meta.get("icc_profile") or {}
+    facts = {
+        "Format": f"{im['format']} {im['mode']}",
+        "Dimensions": f"{im['size'][0]} \u00d7 {im['size'][1]}{frames}",
+        "File size": f"{rep['bytes']:,} B",
+        "File SHA-256": rep["file_sha256"][:16] + "\u2026",
+        "Pixel SHA-256": px["pixel_sha256"][:16] + "\u2026",
+        "Perceptual hash (dHash)": px["perceptual_hash"]["dhash"],
+        "EXIF tags": str(len(meta.get("exif") or {})),
+        "GPS": "yes" if meta.get("gps") else "no",
+        "XMP packet": "yes" if meta.get("xmp") else "no",
+        "IPTC": "yes" if meta.get("iptc") else "no",
+        "ICC profile": icc.get("description") or ("yes" if icc else "none"),
+        "Text chunks": str(len(meta.get("text_chunks") or {})),
+        "Bytes after end of image": f"{st.get('trailing_bytes', 0):,}",
+    }
+    q = st.get("quantization")
+    if q:
+        facts["JPEG encoder fingerprint"] = (
+            f"{q['fingerprint']} (quality \u2248 {q['estimated_quality']})")
+    return facts
+
+
+def _container_check(data: bytes) -> tuple[list[str], list[str]]:
+    found = containers.residuals(data)
+    if found is None:
+        return [], ["Output file structure could not be verified"]
+    return [f"Container: {line}" for line in found], []
+
+
+def _process_image(engine: Engine, job: Path, src: Path, fmt_choice: str,
+                   quality: int) -> dict[str, Any]:
+    fmt, notes = clean_image.output_format(src, fmt_choice)
+    ext = clean_image.EXT[fmt]
+    out = job / f"cleaned{ext}"
+    notes += clean_image.clean(src, out, fmt, quality, engine.repo)
+    before = detect.analyse(src, engine.repo, None, True)
+    after = detect.analyse(out, engine.repo, None, True)
+    for rep in (before, after):
+        if "error" in rep:
+            raise InputError(rep["error"])
+    residual, unchecked = _container_check(out.read_bytes())
+    before_containers = containers.residuals(src.read_bytes()) or []
+    unchecked += detect.unchecked_layers(after)
+    decoded = isinstance(after["pixels"].get("invisible_watermark"), dict)
+    loaded = engine.repo is not None
+    return {
+        "label": f"{before['image']['format']} image", "out": out,
+        "ext": ext, "notes": notes,
+        "before": clean_image.summary(before)[1]
+        + [f"Container: {line}" for line in before_containers],
+        "after": clean_image.summary(after)[1] + residual,
+        "unchecked": unchecked,
+        "layers": [("Pixel rebuild (Pillow)", True),
+                   ("watermarks-remover strip pass", loaded),
+                   ("C2PA / AI-provenance check", loaded),
+                   ("Container structure check", True),
+                   ("Stable Diffusion watermark decode", decoded)],
+        "facts": (image_facts(before), image_facts(after)),
+        "preview": (make_preview(src, job / "preview-before", True),
+                    make_preview(out, job / "preview-after", False)),
+    }
+
+
+def _doc_facts(data: bytes, inspection: documents.Inspection,
+               label: str) -> dict[str, str]:
+    return {"Type": label, "File size": f"{len(data):,} B",
+            "SHA-256": sha256(data)[:16] + "\u2026",
+            "Metadata items found": str(len(inspection.findings)),
+            "Items not checked": str(len(inspection.unchecked))}
+
+
+def _process_document(kind: str, job: Path, data: bytes,
+                      name: str) -> dict[str, Any]:
+    if kind == "pdf":
+        label, ext = "PDF document", ".pdf"
+        before = documents.inspect_pdf(data)
+        cleaned, notes = documents.clean_pdf(data)
+        after = documents.inspect_pdf(cleaned)
+        residual = documents.pdf_value_residuals(cleaned, before.values)
+        layers = [("Document info & XMP removal", True),
+                  ("File ID & private app data removal", True),
+                  ("Annotation author & date anonymization", True),
+                  ("Unreferenced object removal", True),
+                  ("Embedded JPEG metadata strip (lossless)", True),
+                  ("Identity value search in output", True)]
+    else:
+        label = documents.office_label(data)
+        ext = safe_suffix(name) or OFFICE_EXT.get(label, ".docx")
+        before = documents.inspect_office(data)
+        cleaned, notes = documents.clean_office(data)
+        after = documents.inspect_office(cleaned)
+        residual = documents.office_value_residuals(cleaned, before.values)
+        layers = [("Document properties removal", True),
+                  ("Author & revision-ID anonymization", True),
+                  ("Embedded image rebuild", True),
+                  ("ZIP timestamp normalization", True),
+                  ("Identity value search in output", True)]
+    out = job / f"cleaned{ext}"
+    out.write_bytes(cleaned)
+    after.unchecked += [
+        f"{n} (left as it was; not verified)" for n in notes
+        if n.startswith((documents.REBUILD_FAILED, documents.PARSE_FAILED))]
+    return {"label": label, "out": out, "ext": ext, "notes": notes,
+            "before": before.findings, "after": after.findings + residual,
+            "unchecked": after.unchecked, "layers": layers,
+            "facts": (_doc_facts(data, before, label),
+                      _doc_facts(cleaned, after, label))}
+
+
+def _process_svg(engine: Engine, job: Path, data: bytes) -> dict[str, Any]:
+    before = svg.inspect(engine.repo, data)
+    cleaned, notes = svg.clean(engine.repo, data)
+    after = svg.inspect(engine.repo, cleaned)
+    out = job / "cleaned.svg"
+    out.write_bytes(cleaned)
+    return {"label": "SVG image", "out": out, "ext": ".svg",
+            "notes": notes, "before": before.findings,
+            "after": after.findings, "unchecked": after.unchecked,
+            "layers": [("Metadata and XMP removal", True),
+                       ("Provenance comment removal", True),
+                       ("Generator attribute removal", True),
+                       ("Embedded image metadata strip", True),
+                       ("Comment and editor data check", True)],
+            "facts": (_doc_facts(data, before, "SVG image"),
+                      _doc_facts(cleaned, after, "SVG image"))}
+
+
+def _text_facts(value: str, hidden: int, looks: int) -> dict[str, str]:
+    return {"Characters": f"{len(value):,}",
+            "Lines": f"{value.count(chr(10)) + 1:,}",
+            "UTF-8 size": f"{len(value.encode('utf-8')):,} B",
+            "Hidden characters": str(hidden),
+            "Look-alike letters": str(looks)}
+
+
+def _text_counts(segments: list[dict[str, str]]) -> tuple[int, int]:
+    marks = [s for s in segments if "code" in s]
+    hidden = sum(m["action"] == "removed" for m in marks)
+    looks = sum(m["name"].startswith(("CYRILLIC", "GREEK")) for m in marks)
+    return hidden, looks
+
+
+def _process_text(job: Path, text: str, ext: str,
+                  notes: list[str]) -> dict[str, Any]:
+    if len(text) > MAX_TEXT:
+        raise InputError(f"Text is longer than {MAX_TEXT:,} characters")
+    cleaned, segments = documents.scan_text(text)
+    rescan = documents.scan_text(cleaned)[1]
+    out = job / f"cleaned{ext}"
+    out.write_bytes(cleaned.encode("utf-8"))
+    return {
+        "label": "Text", "out": out, "ext": ext, "notes": notes,
+        "before": documents.text_findings(segments),
+        "after": documents.text_findings(rescan),
+        "layers": [("Invisible character removal", True),
+                   ("Whitespace normalization", True),
+                   ("Look-alike letter repair", True)],
+        "facts": (_text_facts(text, *_text_counts(segments)),
+                  _text_facts(cleaned, *_text_counts(rescan))),
+        "segments": segments, "cleaned_text": cleaned,
+    }
+
+
+def _finish(engine: Engine, job: Path, kind: str, name: str,
+            in_data: bytes, r: dict[str, Any], started: float) -> Result:
+    out: Path = r["out"]
+    out_data = out.read_bytes()
+    saved = save_output(engine, safe_stem(name), r["ext"], out)
+    download = job / "download" / saved.name
+    download.parent.mkdir()
+    out.replace(download)
+    fb, fa = r["facts"]
+    return Result(
+        name=name, kind=kind, label=r["label"], input_bytes=len(in_data),
+        output_bytes=len(out_data), changed=in_data != out_data,
+        saved=saved, download=download, before=r["before"],
+        after=r["after"], notes=r["notes"], layers=r["layers"],
+        facts=[(k, fb.get(k, "n/a"), fa.get(k, "n/a"))
+               for k in dict.fromkeys([*fb, *fa])],
+        elapsed_ms=round((time.perf_counter() - started) * 1000),
+        unchecked=r.get("unchecked", []), preview=r.get("preview"),
+        segments=r.get("segments"), cleaned_text=r.get("cleaned_text"))
+
+
+def _new_job(engine: Engine) -> Path:
+    prune_jobs(engine)
+    job = engine.work_dir / uuid.uuid4().hex
+    job.mkdir(parents=True)
+    return job
+
+
+def _run(job: Path, name: str, work: Any) -> Result:
+    try:
+        return work()
+    except InputError:
+        shutil.rmtree(job, ignore_errors=True)
+        raise
+    except Image.DecompressionBombError as e:
+        shutil.rmtree(job, ignore_errors=True)
+        raise InputError(f"Image has too many pixels: {e}") from e
+    except (ValueError, OSError, SyntaxError, EOFError) as e:
+        shutil.rmtree(job, ignore_errors=True)
+        raise InputError(f"Could not process {name}: {e}") from e
+    except BaseException:
+        shutil.rmtree(job, ignore_errors=True)
+        raise
+
+
+def clean_file(engine: Engine, src: Path, name: str,
+               fmt_choice: str = "same", quality: int = 95) -> Result:
+    if fmt_choice not in clean_image.FORMATS:
+        raise InputError("Unknown output format")
+    if not 1 <= quality <= 100:
+        raise InputError("Quality must be between 1 and 100")
+    size = src.stat().st_size
+    if size == 0:
+        raise InputError("The file is empty")
+    if size > MAX_UPLOAD:
+        raise InputError(f"File is larger than {MAX_UPLOAD // 2**20} MB")
+    started = time.perf_counter()
+    data = src.read_bytes()
+    kind = detect_kind(data, name)
+    job = _new_job(engine)
+
+    def work() -> Result:
+        if kind == "image":
+            r = _process_image(engine, job, src, fmt_choice, quality)
+        elif kind in ("pdf", "office"):
+            r = _process_document(kind, job, data, name)
+        elif kind == "svg":
+            r = _process_svg(engine, job, data)
+        else:
+            text, encoding = documents.decode_text(data)
+            notes = [f"read as {encoding}; saved as UTF-8"]
+            if "\ufffd" in text:
+                notes.append("some bytes were not valid text and were "
+                             "replaced with \ufffd")
+            suffix = safe_suffix(name)
+            ext = suffix if suffix in TEXT_EXT else ".txt"
+            r = _process_text(job, text, ext, notes)
+        return _finish(engine, job, kind, name, data, r, started)
+
+    return _run(job, name, work)
+
+
+def clean_text(engine: Engine, text: str) -> Result:
+    if not text.strip():
+        raise InputError("Paste or type some text first")
+    started = time.perf_counter()
+    job = _new_job(engine)
+    name = f"pasted-text-{time.strftime('%Y%m%d-%H%M%S')}.txt"
+
+    def work() -> Result:
+        r = _process_text(job, text, ".txt", [])
+        return _finish(engine, job, "text", name, text.encode("utf-8"), r,
+                       started)
+
+    return _run(job, name, work)

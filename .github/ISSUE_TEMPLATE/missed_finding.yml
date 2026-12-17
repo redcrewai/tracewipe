@@ -1,0 +1,50 @@
+name: Missed finding
+description: TraceWipe missed identifying data in a file, or left it in a cleaned file.
+labels: ["missed finding"]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Share a small file built to reproduce the problem, never a real one.
+        If a cleaned file is reported as clean while it still holds a type of
+        data TraceWipe says it removes, report it privately as described in
+        SECURITY.md instead.
+  - type: input
+    id: version
+    attributes:
+      label: TraceWipe version
+      description: The output of `python -m pip show tracewipe`.
+    validations:
+      required: true
+  - type: dropdown
+    id: type
+    attributes:
+      label: File type
+      options:
+        - Image
+        - SVG
+        - PDF
+        - Office document
+        - Text
+    validations:
+      required: true
+  - type: textarea
+    id: data
+    attributes:
+      label: What data was missed
+      description: Where the data is stored in the file and what it reveals.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: How to see it
+      description: The tool and command that show the data, for example `exiftool -a -G1 photo.jpg`.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: TraceWipe output
+      description: The result and findings TraceWipe reported for the file.
+      render: text

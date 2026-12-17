@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tracewipe"
+version = "1.0.0"
+description = "Detect and remove metadata, provenance marks and hidden characters from images, documents and text."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md",
+                 "src/tracewipe/_vendor/watermarks_remover/LICENSE",
+                 "src/tracewipe/fonts/*-OFL.txt"]
+authors = [{ name = "RedCrew" }]
+requires-python = ">=3.12"
+classifiers = [
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+dependencies = [
+    "numpy==2.5.5",
+    "pillow==13.0.0",
+    "pypdf==7.3.1",
+    "lxml==6.1.3",
+    "gradio==6.33.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/redcrewai/tracewipe"
+Documentation = "https://github.com/redcrewai/tracewipe/tree/main/docs"
+Issues = "https://github.com/redcrewai/tracewipe/issues"
+Changelog = "https://github.com/redcrewai/tracewipe/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+]
+sd = [
+    "opencv-python-headless==5.1.0.95",
+    "PyWavelets==1.10.0",
+]
+
+[project.scripts]
+tracewipe-detect = "tracewipe.detect:main"
+tracewipe-clean = "tracewipe.clean_image:main"
+tracewipe-scan = "tracewipe.scan:main"
+tracewipe-web = "tracewipe.webui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tracewipe*"]
+
+[tool.setuptools.package-data]
+tracewipe = ["_vendor/watermarks_remover/*", "fonts/*", "static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
