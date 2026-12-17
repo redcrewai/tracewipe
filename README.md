@@ -1,0 +1,121 @@
+<p align="center">
+  <a href="https://redcrew.ai"><img alt="TraceWipe by RedCrew. Removes metadata and hidden traces from images, documents and text." src="assets/tracewipe-banner.png" width="100%"></a>
+</p>
+
+<p align="center">
+  <img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-6b1d1f">
+  <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-c4a44a"></a>
+  <a href="https://redcrew.ai"><img alt="Website: redcrew.ai" src="https://img.shields.io/badge/website-redcrew.ai-b2393c"></a>
+</p>
+
+# TraceWipe
+
+TraceWipe finds and removes information that can identify a file or reveal where it came from, such as metadata, C2PA and AI provenance records, hidden characters and encoder fingerprints. It works on images, SVG drawings, PDF documents, Microsoft Office files and plain text.
+
+The original file is never changed. TraceWipe writes a cleaned copy and then inspects that copy again, using checks that do not depend on the cleaning step. The result lists what was removed, what can still be detected and anything it could not inspect.
+
+Everything runs on your computer. TraceWipe sends nothing over the network by default.
+
+## What files give away
+
+A photo can hold the GPS position where it was taken and the serial number of the camera. A Word document keeps the names of the people who edited it, and when. An AI-generated image can carry a C2PA record that names the tool that made it and can also hold names, edit history and device details. Copied text can contain invisible zero-width characters that show where it came from.
+
+TraceWipe removes data stored around the content. It does not remove watermarks hidden in an image's pixels, such as SynthID. A clean result means TraceWipe found nothing it can detect, not that the file cannot be traced. [Limitations](docs/limitations.md) explains what it cannot see.
+
+## Intended use
+
+TraceWipe helps you protect your privacy before you share a file. It removes details you may not want to pass on, such as where a photo was taken, which device took it, who edited a document and hidden characters in text.
+
+Use it on files you own or have permission to change.
+
+### Responsible use
+
+TraceWipe also removes author, copyright and AI provenance information. For your own files, that is your choice. For other people's work, get permission first. Do not use TraceWipe to pass off someone else's work as your own, or to hide AI use where disclosure is required.
+
+[Responsible use](docs/responsible-use.md) has more detail, including legal considerations.
+
+## Install
+
+TraceWipe needs Python 3.12 or newer.
+
+```bash
+git clone https://github.com/redcrewai/tracewipe.git
+cd tracewipe
+python -m venv .venv
+.venv/bin/python -m pip install .
+```
+
+On Windows, use `.venv\Scripts\python.exe` in place of `.venv/bin/python`.
+
+On Debian and Ubuntu, install the venv module first with `sudo apt install python3-venv`, and create the environment with `python3 -m venv .venv`.
+
+## Quick start
+
+The TraceWipe commands are installed in the virtual environment, so activate it first:
+
+```bash
+source .venv/bin/activate
+```
+
+On Windows, run `.venv\Scripts\Activate.ps1` in PowerShell or `.venv\Scripts\activate.bat` in Command Prompt. If PowerShell blocks the script, use Command Prompt instead.
+
+Start the web interface, which opens in your browser at <http://127.0.0.1:8765/>:
+
+```bash
+tracewipe-web
+```
+
+It accepts connections from this computer only. The interface has no login, so start it with another `--host` address only on a network you trust. See [Privacy and network use](docs/privacy.md).
+
+Inspect an image from the command line:
+
+```bash
+tracewipe-detect photo.jpg
+```
+
+Write a cleaned copy of an image, `photo.clean.jpg`, and check it:
+
+```bash
+tracewipe-clean photo.jpg
+```
+
+Report on every supported file in a folder and its subfolders. Add `--clean` to write cleaned copies to `output`:
+
+```bash
+tracewipe-scan photos
+```
+
+## Results
+
+Every cleaned file gets one of four results.
+
+| Result | What it means |
+| --- | --- |
+| ✅ Clean | Nothing detectable remains, and every part of the file was inspected. |
+| ❔ Partly checked | Nothing detectable remains in the parts that were inspected, but some content could not be inspected. |
+| ⚠ Residual data | Some items can still be detected in the cleaned file. |
+| ❌ Failed | The file could not be processed. The reason is shown. |
+
+`tracewipe-clean` and `tracewipe-scan` exit with code `0` when nothing was found, `1` when something was found or could not be inspected, and `2` on an error, so they can be used in scripts. [Command-line tools](docs/command-line.md) lists the exit codes of each command.
+
+## Documentation
+
+- [Getting started](docs/getting-started.md)
+- [The web interface](docs/web-interface.md)
+- [Supported files](docs/supported-files.md)
+- [Command-line tools](docs/command-line.md)
+- [How it works](docs/how-it-works.md)
+- [Privacy and network use](docs/privacy.md)
+- [Limitations](docs/limitations.md)
+
+## Contributing and security
+
+Open an issue for bugs, for data TraceWipe misses and for feature requests, as described in [`CONTRIBUTING.md`](CONTRIBUTING.md). Report security problems privately, as described in [`SECURITY.md`](SECURITY.md). [`CHANGELOG.md`](CHANGELOG.md) lists the changes in each version.
+
+## License
+
+Copyright 2026 RedCrew LLC. Released under the [Apache License 2.0](LICENSE). See [`NOTICE`](NOTICE) for the attribution notice.
+
+TraceWipe includes code from [watermarks-remover](https://github.com/guillaumemeyer/watermarks-remover) by Guillaume Meyer and contributors, licensed under the MIT License. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for details.
+
+All product names and trademarks are the property of their owners. TraceWipe is not affiliated with or endorsed by them.
