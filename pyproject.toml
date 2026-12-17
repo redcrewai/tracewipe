@@ -34,7 +34,7 @@ Changelog = "https://github.com/redcrewai/tracewipe/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [
-    "pytest==9.1.1",
+    "pytest==9.2.0",
 ]
 sd = [
     "opencv-python-headless==5.0.0.93",
