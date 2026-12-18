@@ -6,6 +6,7 @@
   <img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-6b1d1f">
   <a href="LICENSE"><img alt="License: Apache 2.0" src="https://img.shields.io/badge/license-Apache%202.0-c4a44a"></a>
   <a href="https://redcrew.ai"><img alt="Website: redcrew.ai" src="https://img.shields.io/badge/website-redcrew.ai-b2393c"></a>
+  <a href="https://docs.redcrew.ai/tracewipe/"><img alt="Docs: docs.redcrew.ai" src="https://img.shields.io/badge/docs-docs.redcrew.ai-6b1d1f"></a>
 </p>
 
 # TraceWipe
@@ -99,6 +100,8 @@ Every cleaned file gets one of four results.
 `tracewipe-clean` and `tracewipe-scan` exit with code `0` when nothing was found, `1` when something was found or could not be inspected, and `2` on an error, so they can be used in scripts. [Command-line tools](docs/command-line.md) lists the exit codes of each command.
 
 ## Documentation
+
+The guide is also published at [docs.redcrew.ai](https://docs.redcrew.ai/tracewipe/).
 
 - [Getting started](docs/getting-started.md)
 - [The web interface](docs/web-interface.md)
