@@ -1,0 +1,4 @@
+include THIRD_PARTY_NOTICES.md CHANGELOG.md
+recursive-include docs *.md
+include tests/samples.py tests/misbehaving_worker.py
+prune **/__pycache__

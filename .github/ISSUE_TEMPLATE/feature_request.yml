@@ -1,0 +1,18 @@
+name: Feature request
+description: Suggest a new file type, a new kind of metadata or another improvement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you want to do
+      description: The task TraceWipe does not support yet.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: For a file type or metadata, say where the data is stored and what it can reveal.
+    validations:
+      required: true
