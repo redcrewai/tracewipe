@@ -212,7 +212,7 @@ def test_header_names_redcrew(engine: pipeline.Engine) -> None:
     page = webui.header_html(engine)
     assert '<span class="tw-rc-red">Red</span>Crew' in page
     assert 'class="tw-rc-mark"' in page
-    assert "https://redcrew.ai" in page
+    assert '<a class="tw-rc" href="https://redcrew.ai"' in page
     assert "files you own or have the right to change" in webui.NOTES
 
 
