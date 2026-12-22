@@ -73,9 +73,13 @@ Cleaned files are saved as `<name>.clean.<ext>` in the output folder. If that na
 
 ## Temporary files
 
-Uploads are held in the interface's upload cache. The cache is checked every hour, files older than one hour are deleted, and the cache is emptied when the server restarts. TraceWipe keeps no copy of its own.
+Uploads, previews and download copies are kept in a working folder inside your system's temporary folder. Files older than one hour are deleted, and the whole folder is deleted when you stop the server with Ctrl+C.
 
-Previews and download copies are kept in a working folder for one hour, and the folder is deleted when the server stops. Results older than one hour stay in the **Queue**, and their cleaned files stay in the output folder.
+If the server ends in another way, for example when its window is closed or the computer loses power, the folder stays on disk, including the original files you uploaded. TraceWipe deletes it the next time the web interface starts, unless the server that left it was started less than a minute before.
+
+The working folder holds up to 2 GB. When it is full, new uploads are refused until older files are deleted or the server is restarted. Up to 20 requests can wait to be processed. The output folder has no size limit.
+
+Results older than one hour stay in the **Queue**, and their cleaned files stay in the output folder.
 
 ## HTTP API
 

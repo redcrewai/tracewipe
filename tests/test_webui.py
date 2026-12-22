@@ -1,3 +1,4 @@
+import asyncio
 import http.client
 import json
 import os
@@ -21,6 +22,11 @@ VIEW = ["summary", "download", "slider", "text_row", "before_text",
 @pytest.fixture
 def engine(tmp_path: Path) -> pipeline.Engine:
     return pipeline.load_engine(tmp_path / "out", None, isolate=False)
+
+
+@pytest.fixture(autouse=True)
+def gradio_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GRADIO_TEMP_DIR", str(tmp_path / "gradio"))
 
 
 def view(outputs: list[Any]) -> dict[str, Any]:
@@ -208,6 +214,19 @@ def test_header_names_redcrew(engine: pipeline.Engine) -> None:
     assert 'class="tw-rc-mark"' in page
     assert "https://redcrew.ai" in page
     assert "files you own or have the right to change" in webui.NOTES
+
+
+def test_header_lines_share_a_left_edge(engine: pipeline.Engine) -> None:
+    page = webui.header_html(engine)
+    brand = page[page.index('<div class="tw-brand">'):]
+    assert re.sub(r"<svg.*?</svg>", "<svg>", brand).startswith(
+        '<div class="tw-brand"><a class="tw-rc"')
+    assert f'<div class="tw-name">{webui.LOGO}<h1>TraceWipe</h1></div><p>' \
+        in brand
+    assert 'viewBox="2 2 28 28"' in webui.LOGO
+    assert 'viewBox="10.25 -14 205.75 254"' in webui.RC_MARK
+    link = webui.CSS.split(".tw-rc {")[1].split("}")[0]
+    assert "padding-left: 0 !important;" in link
 
 
 def test_theme_uses_only_local_fonts() -> None:
@@ -409,7 +428,7 @@ def test_network_interface_accepts_any_host_name(
     assert webui.main() == 0
     assert seen["server_name"] == "0.0.0.0"
     assert [m.cls for m in seen["app_kwargs"]["middleware"]] == [
-        webui.SameOrigin]
+        webui.SameOrigin, webui.UploadLimit]
 
 
 def launch_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -448,7 +467,7 @@ def test_network_addresses_accept_other_host_names(
     seen = launch_options(tmp_path, monkeypatch, host)
     assert seen["server_name"] == address
     assert [m.cls for m in seen["app_kwargs"]["middleware"]] == [
-        webui.SameOrigin]
+        webui.SameOrigin, webui.UploadLimit]
 
 
 @pytest.mark.parametrize("host", ["::", "[::]"])
@@ -497,6 +516,88 @@ def test_interface_cannot_be_framed(local_port: int) -> None:
     assert response.getheader("X-Frame-Options") == "DENY"
     assert response.getheader("Content-Security-Policy") == (
         "frame-ancestors 'none'")
+
+
+def upload(port: int, size: int) -> http.client.HTTPResponse:
+    body = ('--b\r\nContent-Disposition: form-data; name="files"; '
+            'filename="private.txt"\r\n\r\n' + "x" * size
+            + "\r\n--b--\r\n")
+    return request(port, "POST", "/gradio_api/upload", body,
+                   Content_Type="multipart/form-data; boundary=b")
+
+
+def test_uploads_stay_in_the_working_folder(
+        local_port: int, tmp_path: Path) -> None:
+    assert upload(local_port, 10).status == 200
+    folder = Path(os.environ["GRADIO_TEMP_DIR"])
+    assert folder.name == "uploads"
+    assert folder.parent.name.startswith(pipeline.WORK_PREFIX)
+    assert [p.name for p in folder.rglob("*") if p.is_file()] == [
+        "private.txt"]
+    assert not (tmp_path / "gradio").exists()
+
+
+def test_uploads_stop_at_the_storage_limit(
+        local_port: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pipeline, "MAX_STORED", 5000)
+    assert upload(local_port, 3000).status == 200
+    assert upload(local_port, 3000).status == 413
+    assert upload(local_port, 100).status == 200
+    assert request(local_port, "GET", "/config").status == 200
+
+
+def test_uploads_need_a_known_size(local_port: int) -> None:
+    conn = http.client.HTTPConnection("127.0.0.1", local_port, timeout=30)
+    try:
+        conn.request("POST", "/gradio_api/upload", iter([b"x"]),
+                     {"Content-Type": "multipart/form-data; boundary=b"},
+                     encode_chunked=True)
+        assert conn.getresponse().status == 411
+    finally:
+        conn.close()
+
+
+def test_uploads_in_progress_count_towards_the_limit(
+        engine: pipeline.Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pipeline, "MAX_STORED", 100)
+    scope = {"type": "http", "method": "POST", "path": "/gradio_api/upload",
+             "headers": [(b"content-length", b"60")]}
+    seen: list[int] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Any) -> None:
+        if message["type"] == "http.response.start":
+            seen.append(message["status"])
+
+    async def nested(*_: Any) -> None:
+        await limit(scope, receive, send)
+        raise RuntimeError("disconnected")
+
+    async def accept(*_: Any) -> None:
+        seen.append(200)
+
+    limit = webui.UploadLimit(nested, engine)
+    with pytest.raises(RuntimeError):
+        asyncio.run(limit(scope, receive, send))
+    limit.app = accept
+    asyncio.run(limit(scope, receive, send))
+    assert seen == [413, 200]
+
+
+def test_waiting_jobs_are_limited(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sizes = []
+    queue = gr.Blocks.queue
+
+    def spy(demo: gr.Blocks, **kwargs: Any) -> gr.Blocks:
+        sizes.append(kwargs.get("max_size"))
+        return queue(demo, **kwargs)
+
+    monkeypatch.setattr(gr.Blocks, "queue", spy)
+    launch_options(tmp_path, monkeypatch, "127.0.0.1")
+    assert sizes[-1] == webui.MAX_WAITING == 20
 
 
 @pytest.mark.parametrize("host", [

@@ -179,6 +179,12 @@ def test_office_encoded_property_path_is_cleaned() -> None:
     assert b"Jane Doe" not in read_part(cleaned, "docProps/main.xml")
 
 
+def test_vulnerable_pillow_feature_is_not_used() -> None:
+    package = Path(documents.__file__).parent
+    assert [p.name for p in package.rglob("*.py")
+            if "ImageMath" in p.read_text(encoding="utf-8")] == []
+
+
 def read_part(data: bytes, name: str) -> bytes:
     return documents._open_office(data).read(name)
 

@@ -19,6 +19,7 @@ from tracewipe import clean_image, containers, detect, documents, svg
 from tracewipe.worker import Worker, WorkerError, result
 
 MAX_UPLOAD = 100 * 1024 * 1024
+MAX_STORED = 2 * 1024 ** 3
 MAX_TEXT = 2_000_000
 PREVIEW_SIZE = 1600
 RETENTION_SECONDS = 3600
@@ -73,6 +74,10 @@ class Engine:
     lock: BinaryIO | None = None
     worker: Worker | None = None
     stop: threading.Event = field(default_factory=threading.Event)
+
+    @property
+    def uploads(self) -> Path:
+        return self.work_dir / "uploads"
 
 
 @dataclass
@@ -167,12 +172,34 @@ def remove_stale_work_dirs() -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
+def stored_bytes(engine: Engine) -> int:
+    total = 0
+    for folder, _, names in os.walk(engine.work_dir):
+        for name in names:
+            try:
+                total += os.lstat(os.path.join(folder, name)).st_size
+            except OSError:
+                continue
+    return total
+
+
+def _prune_uploads(folder: Path, now: float) -> None:
+    for path in list(folder.rglob("*")):
+        if path.is_file() and _expired(path, now):
+            try:
+                path.unlink()
+            except OSError:
+                continue
+
+
 def prune_jobs(engine: Engine) -> None:
     now = time.time()
     if not engine.work_dir.is_dir():
         return
     for job in engine.work_dir.iterdir():
-        if job.is_dir() and _expired(job, now):
+        if job == engine.uploads:
+            _prune_uploads(job, now)
+        elif job.is_dir() and _expired(job, now):
             shutil.rmtree(job, ignore_errors=True)
 
 

@@ -3,6 +3,7 @@ import html
 import importlib.util
 import ipaddress
 import logging
+import os
 import re
 import secrets
 import shutil
@@ -21,6 +22,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from tracewipe import __version__, detect, pipeline
 
 MAX_HISTORY = 200
+MAX_WAITING = 20
 USER_NAME = "tracewipe"
 FONTS = Path(__file__).resolve().parent / "fonts"
 STATIC = Path(__file__).resolve().parent / "static"
@@ -68,7 +70,7 @@ NOTES = (
     '<p class="tw-sub"><b class="tw-label">Intended use:</b> privacy. Use '
     "it only on files you own or have the right to change.</p>")
 LOGO = (
-    '<svg class="tw-logo" viewBox="0 0 32 32" aria-hidden="true">'
+    '<svg class="tw-logo" viewBox="2 2 28 28" aria-hidden="true">'
     '<rect x="2.75" y="2.75" width="26.5" height="26.5" fill="#060404" '
     'stroke="#b2393c" stroke-width="1.5"/><path d="M10 17.5c0-3.6 2.7-6.5 '
     '6-6.5s6 2.9 6 6.5M13 21c0-3 1.3-5 3-5s3 2 3 5M16 21v-1.5" '
@@ -76,7 +78,7 @@ LOGO = (
     'stroke-linecap="square"/><path d="M8.5 9.5l15 13" stroke="#c4a44a" '
     'stroke-width="2.4" stroke-linecap="square"/></svg>')
 RC_MARK = (
-    '<svg class="tw-rc-mark" viewBox="-8 -14 224 254" '
+    '<svg class="tw-rc-mark" viewBox="10.25 -14 205.75 254" '
     'aria-hidden="true"><defs><clipPath id="tw-rc-c"><path d="M38 42 H162'
     ' V142 L100 200 L38 142 Z"/></clipPath><mask id="tw-rc-m" '
     'maskUnits="userSpaceOnUse" x="-20" y="-20" width="260" '
@@ -126,12 +128,13 @@ CSS = FONT_CSS + """
 .tw-head { align-items: center !important; }
 .tw-top { display: flex; align-items: center; justify-content: space-between;
   gap: 16px; flex-wrap: wrap; }
-.tw-brand { display: flex; align-items: center; gap: 12px; }
-.tw-logo { width: 40px; height: 40px; flex: none; }
+.tw-name { display: flex; align-items: center; gap: 12px; }
+.tw-logo { width: 35px; height: 35px; flex: none; }
 .tw-brand h1 { margin: 0; font-size: 1.9rem; font-weight: 600;
   font-family: "Cormorant Garamond", Cormorant, Georgia, serif; }
 .tw-rc { display: inline-flex; align-items: center; gap: .6em;
-  margin-bottom: 4px; font-family: var(--font-mono); font-size: .72rem;
+  padding-left: 0 !important; margin-bottom: 4px;
+  font-family: var(--font-mono); font-size: .72rem;
   font-weight: 500; letter-spacing: .3em; text-transform: uppercase;
   color: var(--body-text-color) !important; text-decoration: none; }
 .tw-rc-mark { width: auto; height: 26px; flex: none; }
@@ -286,6 +289,39 @@ class SameOrigin:
         await self.app(scope, receive, send_unframed)
 
 
+class UploadLimit:
+    def __init__(self, app: ASGIApp, engine: pipeline.Engine) -> None:
+        self.app = app
+        self.engine = engine
+        self.incoming = 0
+
+    async def __call__(self, scope: Scope, receive: Receive,
+                       send: Send) -> None:
+        if (scope["type"] != "http" or scope["method"] != "POST"
+                or not scope["path"].rstrip("/").endswith("/upload")):
+            await self.app(scope, receive, send)
+            return
+        length = Headers(scope=scope).get("content-length", "")
+        if not length.isdecimal():
+            refused = PlainTextResponse("Upload size missing", 411)
+            await refused(scope, receive, send)
+            return
+        size = int(length)
+        used = pipeline.stored_bytes(self.engine) + self.incoming
+        if used + size > pipeline.MAX_STORED:
+            refused = PlainTextResponse(
+                f"Upload storage is full (limit "
+                f"{fmt_bytes(pipeline.MAX_STORED)}). Add fewer files at a "
+                f"time, or restart TraceWipe to empty it.", 413)
+            await refused(scope, receive, send)
+            return
+        self.incoming += size
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.incoming -= size
+
+
 def md_escape(text: str) -> str:
     return re.sub(r"([\\`*_{}\[\]()<>#+!|~$])", r"\\\1", text)
 
@@ -316,12 +352,13 @@ def header_html(engine: pipeline.Engine) -> str:
         for name, ok, missing in extras
         for cls, title in [("on", "installed") if ok else missing])
     return (
-        f'<div class="tw-top"><div class="tw-brand">{LOGO}<div>'
+        '<div class="tw-top"><div class="tw-brand">'
         '<a class="tw-rc" href="https://redcrew.ai" target="_blank" '
         f'rel="noopener">{RC_MARK}<span><span class="tw-rc-red">Red</span>'
         "Crew</span></a>"
-        "<h1>TraceWipe</h1><p>Strip metadata, provenance marks and hidden "
-        "characters, then check the result</p></div></div>"
+        f'<div class="tw-name">{LOGO}<h1>TraceWipe</h1></div>'
+        "<p>Strip metadata, provenance marks and hidden characters, "
+        "then check the result</p></div>"
         f'<div class="tw-status">{chips}</div></div>')
 
 
@@ -728,8 +765,9 @@ def main() -> int:
     if engine.repo is None:
         log.warning("%s; continuing without the provenance layer",
                     engine.repo_info)
+    os.environ["GRADIO_TEMP_DIR"] = str(engine.uploads)
     gr.set_static_paths([FONTS])
-    guard = [Middleware(SameOrigin)]
+    guard = [Middleware(SameOrigin), Middleware(UploadLimit, engine=engine)]
     login = None
     if local:
         guard.insert(0, Middleware(TrustedHostMiddleware,
@@ -738,7 +776,7 @@ def main() -> int:
         login = (USER_NAME, secrets.token_urlsafe(18))
         print(f"Sign in as {login[0]} with the password {login[1]}")
     demo = build_app(engine, allow_folder=local)
-    demo.queue(default_concurrency_limit=1)
+    demo.queue(default_concurrency_limit=1, max_size=MAX_WAITING)
     print("Press Ctrl+C to stop the server.", flush=True)
     demo.launch(server_name=address, server_port=args.port,
                 inbrowser=not args.no_browser,

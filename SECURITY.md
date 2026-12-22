@@ -15,6 +15,8 @@ Include the installed version (`python -m pip show tracewipe`), the steps to rep
 
 On its default address, the web interface accepts connections from this computer only and has no login. With another `--host` address, it asks for the password printed when the server starts. Everyone with the password can use the interface and download the cleaned files, and the connection is not encrypted. This is expected behavior, not a vulnerability.
 
+Files are opened in a separate process with limits on time and memory. The process has the same rights as the user who started TraceWipe, so it is not a sandbox: a file that takes control of it could reach that user's files and network. Open files you suspect are malicious in a virtual machine or a container.
+
 Metadata that TraceWipe does not handle yet is usually a missing feature, not a vulnerability. Report it as an issue.
 
 ## Supported versions

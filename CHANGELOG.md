@@ -2,6 +2,22 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Uploaded files no longer stay on disk after the web interface ends without Ctrl+C, for example when its window is closed. They are now kept in TraceWipe's own working folder and deleted at the next start. Earlier versions left them in the `gradio` folder inside the system's temporary folder. If you used the web interface before, check that folder and delete any files of yours.
+
+### Added
+
+- A 2 GB limit on the web interface's working folder, and a limit of 20 waiting requests.
+- An automatic check of every installed dependency for known vulnerabilities, on each push and once a week.
+
+### Changed
+
+- The RedCrew logo, the TraceWipe icon and the description in the web interface share the same left edge.
+- `SECURITY.md` states that the separate cleaning process is not a sandbox.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

@@ -204,6 +204,30 @@ def test_idle_server_prunes_expired_jobs(
         thread.join(5)
 
 
+def test_expired_uploads_are_removed(engine: pipeline.Engine) -> None:
+    old, new, partial = (engine.uploads / name for name in (
+        "a/old.txt", "b/new.txt", "partial"))
+    for path in (old, new, partial):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    past = time.time() - pipeline.RETENTION_SECONDS - 60
+    for path in (old, partial, engine.uploads):
+        os.utime(path, (past, past))
+    pipeline.prune_jobs(engine)
+    assert not old.exists() and not partial.exists()
+    assert new.is_file()
+
+
+def test_uploads_are_removed_with_the_engine(tmp_path: Path) -> None:
+    engine = pipeline.load_engine(tmp_path / "out", None, isolate=False)
+    engine.uploads.mkdir()
+    (engine.uploads / "private.txt").write_bytes(b"x" * 5)
+    assert pipeline.stored_bytes(engine) >= 5
+    pipeline.close_engine(engine)
+    assert not engine.uploads.exists()
+    assert pipeline.stored_bytes(engine) == 0
+
+
 def make_work_dir(age: float, locked_file: bool = True) -> Path:
     path = Path(pipeline.tempfile.mkdtemp(prefix=pipeline.WORK_PREFIX))
     job = path / "job"
