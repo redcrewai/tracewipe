@@ -72,6 +72,25 @@ def test_nothing_found_exits_0(tmp_path: Path,
     assert "Scanned 1 file: 1 with nothing found." in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("options", [[], ["--clean"]])
+@pytest.mark.parametrize(("installed", "image", "shown"), [
+    (False, True, True), (True, True, False), (False, False, False)])
+def test_missing_watermark_decoder_is_mentioned_for_images(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch, options: list[str],
+        installed: bool, image: bool, shown: bool) -> None:
+    monkeypatch.setattr(scan.detect, "HAS_IMWATERMARK", installed)
+    root = tmp_path / "in"
+    root.mkdir()
+    (root / "a.txt").write_text("plain text\n", encoding="utf-8")
+    if image:
+        Image.new("RGB", (8, 8)).save(root / "a.png")
+    if options:
+        options = [*options, "-o", str(tmp_path / "out")]
+    assert run([str(root), *options], monkeypatch) in (0, 1)
+    assert (scan.detect.NO_DECODER_NOTE in capsys.readouterr().out) == shown
+
+
 def test_accepts_single_files(tmp_path: Path,
                               capsys: pytest.CaptureFixture[str],
                               monkeypatch: pytest.MonkeyPatch) -> None:

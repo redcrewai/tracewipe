@@ -25,4 +25,5 @@ jobs:
       - run: python -m venv --without-pip app
       - run: python -m pip --python app/bin/python install ".[sd]"
       - run: python -m pip install pip-audit==2.10.1
-      - run: python -m pip_audit --progress-spinner off --ignore-vuln CVE-2026-137940 --path app/lib/python3.12/site-packages
+      - name: Audit, except the Pillow ImageMath flaw (not used here, remove the exception when Pillow fixes it)
+        run: python -m pip_audit --progress-spinner off --ignore-vuln CVE-2026-137940 --path app/lib/python3.12/site-packages

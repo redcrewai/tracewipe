@@ -172,15 +172,47 @@ def remove_stale_work_dirs() -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def stored_bytes(engine: Engine) -> int:
+def stored_bytes(root: Path) -> int:
     total = 0
-    for folder, _, names in os.walk(engine.work_dir):
+    for folder, _, names in os.walk(root):
         for name in names:
             try:
                 total += os.lstat(os.path.join(folder, name)).st_size
             except OSError:
                 continue
     return total
+
+
+def _finished_jobs(engine: Engine) -> list[Path]:
+    found = []
+    for download in engine.work_dir.glob("*/download"):
+        try:
+            if any(download.iterdir()):
+                found.append((download.parent.stat().st_mtime,
+                              download.parent))
+        except OSError:
+            continue
+    return [job for _, job in sorted(found)]
+
+
+def make_room(engine: Engine, needed: int) -> bool:
+    excess = stored_bytes(engine.work_dir) + needed - MAX_STORED
+    if excess <= 0:
+        return True
+    sizes = [(job, stored_bytes(job)) for job in _finished_jobs(engine)]
+    if sum(size for _, size in sizes) < excess:
+        return False
+    for job, size in sizes:
+        shutil.rmtree(job, ignore_errors=True)
+        excess -= size
+        if excess <= 0:
+            break
+    return True
+
+
+def storage_full() -> str:
+    return (f"Temporary storage is full (limit {MAX_STORED / 2**30:g} GB). "
+            f"Add fewer files at a time, or restart TraceWipe to empty it.")
 
 
 def _prune_uploads(folder: Path, now: float) -> None:
@@ -533,6 +565,8 @@ def _finish(engine: Engine, job: Path, kind: str, name: str,
 
 def _new_job(engine: Engine) -> Path:
     prune_jobs(engine)
+    if not make_room(engine, 1):
+        raise InputError(storage_full())
     job = engine.work_dir / uuid.uuid4().hex
     job.mkdir(parents=True)
     return job

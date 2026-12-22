@@ -33,7 +33,7 @@ tracewipe-detect photo.jpg --json > report.json
 The report contains:
 
 - **Verdict**: whether AI or provenance marks were found, and whether identifying metadata was found.
-- **[1] Provenance**: C2PA and AI metadata findings, each with a confidence level, and the SynthID score when it is turned on.
+- **[1] Provenance**: C2PA and AI metadata findings, each with a confidence level, and the SynthID score when it is turned on. `[confirmed]` means that the data was found in the file. It does not mean that a C2PA signature was checked or that the record is true.
 - **[2-4] Metadata, structure and pixel findings**: one line for each identifying item, such as GPS coordinates, serial numbers, XMP document IDs, appended data or a decoded invisible watermark.
 - **JPEG encoder fingerprint** and the map of JPEG segments or PNG chunks.
 - **[5] Identity**: the perceptual hashes.
@@ -43,6 +43,8 @@ The report contains:
 | `0` | Every input was inspected, and no AI or provenance marks were found. |
 | `1` | Every input was inspected, and AI or provenance marks were found. |
 | `2` | At least one input could not be inspected because it is missing, unreadable or too large. |
+
+In the JSON output, `chi2_embed_prob` is the score of a statistical test on the lowest bit of each pixel, from 0 to 1. It is not the probability that the image holds hidden data. Noisy photos can score high too.
 
 Exit code `0` is about AI and provenance marks only. Personal metadata such as GPS coordinates or camera serial numbers can still be there. Check the report, or the `verdict.identifying_metadata` field in the JSON output.
 
@@ -78,7 +80,7 @@ The command prints the items it removed (`✓`), the items still present (`✗`)
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Nothing detectable remains in the output, and every check ran. |
+| `0` | Nothing detectable remains in the output, and every installed check ran. |
 | `1` | Some items remain, or a check could not run. They are listed under "Still present" or "Not checked". |
 | `2` | The arguments are invalid, the input is unreadable or too large, watermarks-remover is not available, the output folder cannot be written to, or the output file already exists. |
 
@@ -117,6 +119,8 @@ tracewipe-scan photos --no-recursive
 # Clean every supported file in two folders into the cleaned folder
 tracewipe-scan photos documents --clean -o cleaned
 ```
+
+If the optional [Stable Diffusion decoder](getting-started.md#stable-diffusion-decoder) is not installed and images were processed, a line after the summary says that this check did not run. It does not change the results or the exit code. `tracewipe-clean` prints the same line.
 
 Each file gets a line that starts with its result, followed by the items found or still present. In a report the results are `[findings]`, `[nothing found]`, `[partly checked]` and `[error]`. With `--clean` they are `[clean]`, `[residual data]`, `[partly checked]` and `[error]`, as described in [the queue](web-interface.md#the-queue). A summary follows the last file:
 

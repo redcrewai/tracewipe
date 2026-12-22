@@ -267,6 +267,8 @@ def _print_result(src: Path, out: Path, fmt: str, notes: list[str],
         detect.emit("\nNot checked:")
     for line in unchecked:
         detect.emit(f"  ? {line}")
+    if not detect.HAS_IMWATERMARK:
+        detect.emit(f"\n{detect.NO_DECODER_NOTE}")
     detect.emit(f"\n{LIMIT_NOTE}")
 
 
@@ -275,9 +277,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         prog="tracewipe-clean",
         description="Write a cleaned copy of an image and check it.",
-        epilog="Exit status: 0 means the copy is clean and every check ran, "
-               "1 means something remains or could not be checked, 2 means "
-               "an error.")
+        epilog="Exit status: 0 means the copy is clean and every installed "
+               "check ran, 1 means something remains or could not be "
+               "checked, 2 means an error.")
     ap.add_argument("path", type=Path, help="image file to clean")
     ap.add_argument("-o", "--output", type=Path,
                     help="path for the cleaned copy (default: "

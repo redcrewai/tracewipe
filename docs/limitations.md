@@ -2,7 +2,11 @@
 
 TraceWipe removes information stored around the content of a file and checks the result. It does not change what the file shows, and some kinds of hidden marks are out of its reach.
 
-**Watermarks inside an image's pixels are not removed.** SynthID, Digimarc, StegaStamp, Tree-Ring and similar marks are part of the pixel values. TraceWipe cannot remove them, and no local check can prove that they are absent. A clean result means that nothing detectable was found.
+**Watermarks inside an image's pixels are not removed.** SynthID, Digimarc, StegaStamp, Tree-Ring and similar marks are part of the pixel values. TraceWipe cannot remove them, and no local check can prove that they are absent. A clean result means that the checks that ran found nothing. Optional checks that are not installed are not part of it.
+
+**The Stable Diffusion watermark check misses many marks.** The optional decoder often cannot read a mark even in an unchanged image. Saving the image as JPEG, resizing it or cropping it usually makes the mark unreadable. Finding a mark is meaningful. Finding none does not show that an image is unmarked.
+
+**C2PA records are found, not verified.** TraceWipe reports that a file holds a C2PA record. It does not check the signature or whether the record is true.
 
 **The perceptual hash does not change.** Perceptual hashes are designed to match visually similar copies, so the cleaned image still matches the original.
 

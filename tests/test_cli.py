@@ -93,6 +93,19 @@ def test_clean_removes_c2pa(tmp_path: Path,
     assert src.read_bytes() == ai_c2pa_jpeg()
 
 
+@pytest.mark.parametrize("installed", [False, True])
+def test_clean_says_when_the_watermark_decoder_is_missing(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch, installed: bool) -> None:
+    monkeypatch.setattr(clean_image.detect, "HAS_IMWATERMARK", installed)
+    path = tmp_path / "a.png"
+    Image.new("RGB", (8, 8)).save(path)
+    monkeypatch.setattr(sys, "argv", ["tracewipe-clean", str(path)])
+    assert clean_image.main() == 0
+    out = capsys.readouterr().out
+    assert (clean_image.detect.NO_DECODER_NOTE in out) != installed
+
+
 def test_clean_png_output(tmp_path: Path,
                           monkeypatch: pytest.MonkeyPatch) -> None:
     src = tmp_path / "photo.jpg"

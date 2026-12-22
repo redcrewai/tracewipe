@@ -136,8 +136,9 @@ def main() -> int:
         description="Find every supported file in folders and report what "
                     "each one contains, or clean them with --clean.",
         epilog="Exit status: 0 means nothing was found, or every cleaned "
-               "copy is clean and every check ran, 1 means something was "
-               "found, remains or could not be checked, 2 means an error.")
+               "copy is clean and every installed check ran, 1 means "
+               "something was found, remains or could not be checked, 2 "
+               "means an error.")
     ap.add_argument("paths", nargs="+", type=Path,
                     help="files or folders to scan")
     ap.add_argument("--no-recursive", action="store_true",
@@ -185,6 +186,7 @@ def main() -> int:
         print(f"warning: {info}", file=sys.stderr)
     process_worker = engine.worker if engine else worker.Worker(args.repo)
     counts: Counter[str] = Counter()
+    kinds: set[str] = set()
     skipped = 0
 
     def handle(path: Path) -> str | None:
@@ -193,6 +195,7 @@ def main() -> int:
             if reason:
                 detect.emit(f"[skipped] {path}: {reason}")
             return None
+        kinds.add(kind)
         if engine is None:
             return report_one(path, kind, process_worker)
         return clean_one(path, engine, args.format, args.quality)
@@ -227,6 +230,8 @@ def main() -> int:
     else:
         summarise("Cleaned", counts, CLEAN_TAGS, skipped)
         bad = counts["residual"] + counts["partial"]
+    if "image" in kinds and not detect.HAS_IMWATERMARK:
+        print(detect.NO_DECODER_NOTE)
     if counts["error"]:
         return 2
     return 1 if bad else 0

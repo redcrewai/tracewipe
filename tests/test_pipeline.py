@@ -222,10 +222,51 @@ def test_uploads_are_removed_with_the_engine(tmp_path: Path) -> None:
     engine = pipeline.load_engine(tmp_path / "out", None, isolate=False)
     engine.uploads.mkdir()
     (engine.uploads / "private.txt").write_bytes(b"x" * 5)
-    assert pipeline.stored_bytes(engine) >= 5
+    assert pipeline.stored_bytes(engine.work_dir) >= 5
     pipeline.close_engine(engine)
     assert not engine.uploads.exists()
-    assert pipeline.stored_bytes(engine) == 0
+    assert pipeline.stored_bytes(engine.work_dir) == 0
+
+
+def test_full_storage_drops_the_oldest_results_first(
+        engine: pipeline.Engine, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    src = write(tmp_path, "p.jpg", jpeg_with_exif())
+    results = [pipeline.clean_file(engine, src, "p.jpg") for _ in range(3)]
+    for age, r in zip((30, 20, 10), results, strict=True):
+        past = time.time() - age
+        os.utime(r.download.parent.parent, (past, past))
+    monkeypatch.setattr(pipeline, "MAX_STORED",
+                        pipeline.stored_bytes(engine.work_dir))
+    newest = pipeline.clean_file(engine, src, "p.jpg")
+    assert [r.download.is_file() for r in (*results, newest)] == [
+        False, True, True, True]
+    assert all(r.saved.is_file() for r in (*results, newest))
+
+
+def test_cleaning_stops_when_uploads_fill_the_storage(
+        engine: pipeline.Engine, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    src = write(tmp_path, "p.jpg", jpeg_with_exif())
+    kept = pipeline.clean_file(engine, src, "p.jpg")
+    engine.uploads.mkdir()
+    (engine.uploads / "big.bin").write_bytes(bytes(5000))
+    monkeypatch.setattr(pipeline, "MAX_STORED", 5000)
+    with pytest.raises(pipeline.InputError, match="storage is full"):
+        pipeline.clean_file(engine, src, "p.jpg")
+    with pytest.raises(pipeline.InputError, match="storage is full"):
+        pipeline.clean_text(engine, "text")
+    assert kept.download.is_file()
+    assert len(jobs(engine)) == 2
+
+
+def test_making_room_keeps_a_job_that_is_running(
+        engine: pipeline.Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    job = pipeline._new_job(engine)
+    (job / "cleaned.png").write_bytes(bytes(100))
+    monkeypatch.setattr(pipeline, "MAX_STORED", 50)
+    assert not pipeline.make_room(engine, 1)
+    assert (job / "cleaned.png").is_file()
 
 
 def make_work_dir(age: float, locked_file: bool = True) -> Path:

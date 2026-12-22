@@ -103,6 +103,8 @@ Removed (5):
 Still present:
   nothing detectable
 
+Not run: the Stable Diffusion watermark check. Its optional decoder is not installed.
+
 Not checked or not removable here: invisible pixel watermarks, such as SynthID, and the perceptual hash.
 ```
 

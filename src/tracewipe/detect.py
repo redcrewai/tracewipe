@@ -31,6 +31,8 @@ HAS_IMWATERMARK = all(importlib.util.find_spec(m) is not None
                       for m in ("imwatermark", "cv2", "pywt"))
 IMWATERMARK_HINT = ("skipped (optional decoder not installed, see "
                     "Optional components in Getting started)")
+NO_DECODER_NOTE = ("Not run: the Stable Diffusion watermark check. Its "
+                   "optional decoder is not installed.")
 MIN_WATERMARK_PIXELS = 256 * 256
 SD_V1_BITS = 136
 SDXL_LENGTH = 48

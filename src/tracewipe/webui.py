@@ -307,12 +307,8 @@ class UploadLimit:
             await refused(scope, receive, send)
             return
         size = int(length)
-        used = pipeline.stored_bytes(self.engine) + self.incoming
-        if used + size > pipeline.MAX_STORED:
-            refused = PlainTextResponse(
-                f"Upload storage is full (limit "
-                f"{fmt_bytes(pipeline.MAX_STORED)}). Add fewer files at a "
-                f"time, or restart TraceWipe to empty it.", 413)
+        if not pipeline.make_room(self.engine, self.incoming + size):
+            refused = PlainTextResponse(pipeline.storage_full(), 413)
             await refused(scope, receive, send)
             return
         self.incoming += size

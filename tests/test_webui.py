@@ -546,6 +546,26 @@ def test_uploads_stop_at_the_storage_limit(
     assert request(local_port, "GET", "/config").status == 200
 
 
+def test_uploads_make_room_by_dropping_finished_results(
+        engine: pipeline.Engine, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    src = tmp_path / "p.jpg"
+    src.write_bytes(jpeg_with_exif())
+    done = pipeline.clean_file(engine, src, "p.jpg")
+    monkeypatch.setattr(pipeline, "MAX_STORED",
+                        pipeline.stored_bytes(engine.work_dir))
+    seen = []
+
+    async def accept(*_: Any) -> None:
+        seen.append("accepted")
+
+    scope = {"type": "http", "method": "POST", "path": "/gradio_api/upload",
+             "headers": [(b"content-length", b"100")]}
+    asyncio.run(webui.UploadLimit(accept, engine)(scope, None, None))
+    assert seen == ["accepted"]
+    assert not done.download.exists() and done.saved.is_file()
+
+
 def test_uploads_need_a_known_size(local_port: int) -> None:
     conn = http.client.HTTPConnection("127.0.0.1", local_port, timeout=30)
     try:

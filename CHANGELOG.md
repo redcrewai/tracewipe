@@ -10,13 +10,16 @@ All notable changes to this project are listed here. The format follows [Keep a 
 
 ### Added
 
-- A 2 GB limit on the web interface's working folder, and a limit of 20 waiting requests.
+- A limit of about 2 GB on the web interface's working folder. When it is full, the previews of the oldest results are deleted first. New files are refused only if that is not enough.
+- A limit of 20 waiting requests in the web interface.
+- `tracewipe-scan` and `tracewipe-clean` say when the Stable Diffusion watermark check did not run because its optional decoder is not installed.
 - An automatic check of every installed dependency for known vulnerabilities, on each push and once a week.
 
 ### Changed
 
 - The RedCrew logo, the TraceWipe icon and the description in the web interface share the same left edge.
 - `SECURITY.md` states that the separate cleaning process is not a sandbox.
+- The user guide explains what a clean result covers, how often the Stable Diffusion watermark check misses a mark, that C2PA records are not verified, and what `chi2_embed_prob` means.
 
 ## [1.1.0] - 2026-12-21
 
