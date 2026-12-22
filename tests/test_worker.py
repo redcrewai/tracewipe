@@ -5,8 +5,10 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 import pytest
-from tracewipe import clean_image, detect, pipeline, scan, worker
+from tracewipe import (clean_image, detect, pipeline, scan, worker,
+                       worker_main)
 from samples import jpeg_with_exif, make_docx, make_pdf
 
 HELPER = Path(__file__).with_name("misbehaving_worker.py")
@@ -130,6 +132,26 @@ def test_memory_use_is_limited(misbehaving: None, engine: pipeline.Engine,
     with pytest.raises(RuntimeError, match="MemoryError"):
         clean(engine, tmp_path, "memory.txt")
     assert clean(engine, tmp_path, "good.txt").cleaned_text == "hi there"
+
+
+def test_posix_limits_are_set_even_if_one_is_refused(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    limits = {}
+
+    def setrlimit(kind: str, values: tuple[int, int]) -> None:
+        if kind == "memory":
+            raise ValueError("refused")
+        limits[kind] = values
+
+    fake = SimpleNamespace(RLIMIT_AS="memory", RLIMIT_CORE="core",
+                           getrlimit=lambda kind: (5, 9),
+                           setrlimit=setrlimit)
+    monkeypatch.setattr(worker_main, "RESOURCE", fake)
+    worker_main._limit_posix(1000)
+    assert limits == {"core": (0, 9)}
+    monkeypatch.setattr(fake, "setrlimit", limits.__setitem__)
+    worker_main._limit_posix(1000)
+    assert limits == {"memory": (1000, 9), "core": (0, 9)}
 
 
 def test_scan_continues_after_a_crash(

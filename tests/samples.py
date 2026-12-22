@@ -48,6 +48,30 @@ def jpeg_with_exif(progressive: bool = False) -> bytes:
     return buf.getvalue()
 
 
+def jpeg_with_gps() -> bytes:
+    exif = Image.Exif()
+    exif.get_ifd(0x8825).update({
+        1: "S", 2: (33.0, 51.0, 36.0), 3: "W", 4: (70.0, 30.0, 0.0)})
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), "red").save(buf, "JPEG", exif=exif.tobytes())
+    return buf.getvalue()
+
+
+def jpeg_with_iptc() -> bytes:
+    records = b"".join(
+        b"\x1c\x02" + bytes([number]) + struct.pack(">H", len(value)) + value
+        for number, value in ((80, b"Jane Doe"), (90, b"Utrecht"),
+                              (25, b"first"), (25, b"second")))
+    records += b"\x00" * (len(records) % 2)
+    payload = (b"Photoshop 3.0\x008BIM\x04\x04\x00\x00"
+               + struct.pack(">I", len(records)) + records)
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), "red").save(buf, "JPEG")
+    data = buf.getvalue()
+    return (data[:2] + b"\xff\xed" + struct.pack(">H", len(payload) + 2)
+            + payload + data[2:])
+
+
 def _box(kind: bytes, payload: bytes) -> bytes:
     return struct.pack(">I", 8 + len(payload)) + kind + payload
 

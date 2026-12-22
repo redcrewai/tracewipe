@@ -434,6 +434,14 @@ def test_tiff_with_an_empty_tag_is_not_verified() -> None:
     assert containers.residuals(data) is None
 
 
+def test_jpeg_profile_is_kept_next_to_other_app2_data() -> None:
+    profile = icc(1, 1, SRGB)
+    data = plain_jpeg(segment(0xE2, b"MPF\x00" + TRACKER) + profile)
+    found = containers.jpeg_residuals(data)
+    assert found is not None and len(found) == 1
+    assert containers.strip_jpeg(data) == plain_jpeg(profile)
+
+
 @pytest.mark.parametrize("marker", [0x02, 0xC8, 0xDC, 0xDE, 0xDF, 0xF0,
                                     0xFD])
 def test_unusual_jpeg_segments_are_reported_and_removed(marker: int) -> None:

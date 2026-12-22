@@ -20,6 +20,18 @@ def run(main: Callable[[], int], args: list[str],
     return main()
 
 
+def test_output_switches_to_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
+    streams = [io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+               for _ in range(2)]
+    monkeypatch.setattr(sys, "stdout", streams[0])
+    monkeypatch.setattr(sys, "stderr", streams[1])
+    detect.use_utf8_stdout()
+    for stream in streams:
+        print("\u2713 \u540d.jpg", file=stream, flush=True)
+        assert stream.buffer.getvalue().decode().strip() == (
+            "\u2713 \u540d.jpg")
+
+
 def test_detect_json_reports_c2pa(tmp_path: Path,
                                   capsys: pytest.CaptureFixture[str],
                                   monkeypatch: pytest.MonkeyPatch) -> None:

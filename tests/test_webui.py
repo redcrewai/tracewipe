@@ -134,6 +134,17 @@ def result(**changes: Any) -> pipeline.Result:
     return pipeline.Result(**(base | changes))
 
 
+@pytest.mark.parametrize("changes, title", [
+    ({}, "\u2705 a.jpg"),
+    ({"after": ["GPS"]}, "\u26a0 a.jpg (1 left)"),
+    ({"unchecked": ["x.emf"]}, "\u2754 a.jpg (1 not checked)"),
+])
+def test_queue_marks_only_clean_files_as_clean(changes: dict[str, Any],
+                                               title: str) -> None:
+    entry = webui._entry("a.jpg", result(**changes), None)
+    assert entry["title"] == title
+
+
 @pytest.mark.parametrize("changes, tone, head", [
     ({}, "clean", "No metadata or provenance marks remain"),
     ({"kind": "pdf"}, "clean", "Nothing detectable remains"),
@@ -329,6 +340,41 @@ def test_folder_controls_only_when_allowed(engine: pipeline.Engine) -> None:
     assert "set_folder" not in api_names(webui.build_app(engine))
     allowed = api_names(webui.build_app(engine, allow_folder=True))
     assert {"set_folder", "browse_folder"} <= allowed
+
+
+def handlers(engine: pipeline.Engine) -> dict[str, Any]:
+    demo = webui.build_app(engine, allow_folder=True)
+    return {fn.name: fn.fn for fn in demo.fns.values() if fn.fn}
+
+
+def test_page_actions_clean_files_and_text(engine: pipeline.Engine,
+                                           tmp_path: Path) -> None:
+    run = handlers(engine)
+    src = tmp_path / "p.jpg"
+    src.write_bytes(jpeg_with_exif())
+    history = run["on_files"]([str(src)], "png", 95, [])[0]
+    assert history[0]["result"].saved.name == "p.clean.png"
+    history = run["on_pasted"](str(src), "same", 95, history)[0]
+    assert history[-1]["result"].saved.suffix == ".jpg"
+    outputs = run["on_text"]("a\u200bb", history)
+    history = outputs[0]
+    assert history[-1]["result"].cleaned_text == "ab"
+    assert len(history) == 3
+    ignored = run["on_pasted"](None, "same", 95, history)
+    assert ignored[0] is history and len(ignored) == len(outputs)
+
+
+def test_page_actions_change_settings(
+        engine: pipeline.Engine, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    run = handlers(engine)
+    assert [run["on_format"](f)["visible"]
+            for f in ("same", "png", "jpeg")] == [True, False, True]
+    typed, picked = tmp_path / "typed", tmp_path / "picked"
+    assert run["on_folder"](str(typed)) == str(typed.resolve())
+    monkeypatch.setattr(webui, "pick_folder", lambda _: str(picked))
+    assert run["on_browse"]() == str(picked.resolve())
+    assert engine.output_dir == picked.resolve()
 
 
 def test_set_folder_applies_or_keeps_old(engine: pipeline.Engine,

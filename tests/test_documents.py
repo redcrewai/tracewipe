@@ -898,8 +898,10 @@ def test_office_property_parts_found_without_usable_rels(
     ("\U0001F468\u200d\U000e0100\U0001F469", "\U0001F468\u200d\U0001F469"),
     ("\U0001F600\u200c\U0001F600", "\U0001F600\U0001F600"),
     ("❤\ufe0f\u200d\U0001F525", "❤\ufe0f\u200d\U0001F525"),
+    ("\u845b\U000e0100\u4e2d\ufe00", "\u845b\U000e0100\u4e2d\ufe00"),
+    ("a\U000e0100b\ufe00", "ab"),
 ], ids=["vs-after-zwnj", "vs-after-zwj", "zwnj-between-emoji",
-        "heart-on-fire"])
+        "heart-on-fire", "vs-after-cjk", "vs-after-latin"])
 def test_text_variation_selectors_and_emoji_joiners(
         text: str, expected: str) -> None:
     cleaned, _ = documents.scan_text(text)
@@ -1578,6 +1580,49 @@ def pdf_with(key: str, value: Any, on_page: bool = False) -> bytes:
 def pdf_dict(**items: Any) -> DictionaryObject:
     return DictionaryObject({NameObject(f"/{key}"): value
                              for key, value in items.items()})
+
+
+def pdf_with_xref_stream() -> bytes:
+    out = bytearray(b"%PDF-1.5\n")
+    offsets = []
+    for number, body in enumerate((
+            b"<</Type/Catalog/Pages 2 0 R>>",
+            b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 9 9]>>"), 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    offsets.append(len(out))
+    table = bytes(5) + b"".join(
+        b"\x01" + offset.to_bytes(3, "big") + b"\x00" for offset in offsets)
+    out += (b"4 0 obj\n<</Type/XRef/Size 5/W[1 3 1]/Root 1 0 R/Length %d>>"
+            b"stream\n%s\nendstream\nendobj\nstartxref\n%d\n%%%%EOF"
+            % (len(table), table, offsets[-1]))
+    return bytes(out)
+
+
+def test_pdf_cross_reference_stream_is_not_reported() -> None:
+    assert documents.inspect_pdf(pdf_with_xref_stream()).findings == []
+
+
+def test_pdf_private_record_is_not_taken_for_an_annotation() -> None:
+    record = pdf_dict(M=TextStringObject("D:20240101"),
+                      NM=TextStringObject("part-7"))
+    data = pdf_with("/Extra", record)
+    cleaned, _ = documents.clean_pdf(data)
+    for pdf in (data, cleaned):
+        root = PdfReader(io.BytesIO(pdf)).trailer["/Root"]
+        assert root["/Extra"] == record
+    assert not any("annotation" in line
+                   for line in documents.inspect_pdf(cleaned).findings)
+
+
+def test_pdf_typed_object_is_not_taken_for_document_information() -> None:
+    record = pdf_dict(Type=NameObject("/Record"),
+                      Author=TextStringObject("Jane Roe"))
+    found = documents.inspect_pdf(pdf_with("/Extra", record)).findings
+    assert any("/Extra" in line for line in found)
+    assert not any(line.startswith("Document information")
+                   and "Jane Roe" in line for line in found)
 
 
 def pdf_stream(data: bytes) -> StreamObject:

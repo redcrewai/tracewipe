@@ -7,12 +7,30 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image, ImageCms
 from tracewipe import clean_image, detect
+from samples import jpeg_with_gps, jpeg_with_iptc
 
 
 def rebuild(tmp_path: Path, img_path: Path, fmt: str) -> Path:
     out = tmp_path / f"out{clean_image.EXT[fmt]}"
     clean_image.rebuild(img_path, out, fmt, 95)
     return out
+
+
+@pytest.mark.parametrize("data, expected", [
+    (jpeg_with_gps(), ["GPS location embedded: -33.86000, -70.50000"]),
+    (jpeg_with_iptc(), ["IPTC By-line: Jane Doe", "IPTC City: Utrecht"]),
+], ids=["gps", "iptc"])
+def test_location_and_author_are_found_and_removed(
+        tmp_path: Path, data: bytes, expected: list[str]) -> None:
+    src = tmp_path / "photo.jpg"
+    src.write_bytes(data)
+    out = tmp_path / "out.jpg"
+    repo, _ = detect.load_repo(None)
+    report = clean_image.clean_and_check(src, out, "jpeg", 95, repo)
+    assert [line for line in report["before"]
+            if line.startswith(("GPS", "IPTC"))] == expected
+    assert report["after"] == []
+    assert b"Jane Doe" not in out.read_bytes()
 
 
 def test_rgb_transparency_key_becomes_alpha(tmp_path: Path) -> None:

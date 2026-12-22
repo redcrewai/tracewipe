@@ -320,6 +320,23 @@ def test_stale_cleanup_skips_unreadable_dirs(
         pipeline.shutil.rmtree(foreign, ignore_errors=True)
 
 
+def test_stale_cleanup_keeps_folders_of_other_users(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    path = make_work_dir(age=7200)
+    owner = path.stat().st_uid
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "getuid", lambda: owner + 1, raising=False)
+            pipeline.remove_stale_work_dirs()
+        assert path.is_dir()
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "getuid", lambda: owner, raising=False)
+            pipeline.remove_stale_work_dirs()
+        assert not path.exists()
+    finally:
+        pipeline.shutil.rmtree(path, ignore_errors=True)
+
+
 def test_stale_cleanup_does_not_follow_lock_symlinks(tmp_path: Path) -> None:
     target = tmp_path / "victim.txt"
     target.write_bytes(b"keep")
