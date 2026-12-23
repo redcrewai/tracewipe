@@ -2,7 +2,7 @@
 
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.1] - 2026-12-23
 
 ### Fixed
 
@@ -43,4 +43,5 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - Only JPEG, PNG, WebP, GIF, TIFF and BMP images are opened. EPS, WMF and other formats are refused, also when renamed.
 - More hidden data is removed from PDF, Office and SVG files. Data that is kept because a document may need it is reported, so some files that were shown as clean now show residual data.
 
+[1.1.1]: https://github.com/redcrewai/tracewipe/releases/tag/v1.1.1
 [1.1.0]: https://github.com/redcrewai/tracewipe/releases/tag/v1.1.0
