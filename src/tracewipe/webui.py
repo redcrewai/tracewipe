@@ -78,27 +78,26 @@ LOGO = (
     'stroke-linecap="square"/><path d="M8.5 9.5l15 13" stroke="#c4a44a" '
     'stroke-width="2.4" stroke-linecap="square"/></svg>')
 RC_MARK = (
-    '<svg class="tw-rc-mark" viewBox="10.25 -14 205.75 254" '
+    '<svg class="tw-rc-mark" viewBox="8.5 -14 207.5 254" '
     'aria-hidden="true"><defs><clipPath id="tw-rc-c"><path d="M38 42 H162'
     ' V142 L100 200 L38 142 Z"/></clipPath><mask id="tw-rc-m" '
     'maskUnits="userSpaceOnUse" x="-20" y="-20" width="260" '
     'height="280"><rect x="-20" y="-20" width="260" height="280" '
-    'fill="white"/><circle cx="178" cy="22" r="21" '
-    'fill="black"/></mask></defs><g mask="url(#tw-rc-m)"><path d="M36 12 '
-    'H164 L188 36 V150 L100 232 L12 150 V36 Z" fill="none" '
-    'stroke="#b2393c" stroke-width="3.5"/><path d="M42 30 H158 L170 42 '
-    'V144 L100 209 L30 144 V42 Z" fill="none" stroke="#b2393c" '
-    'stroke-width="1.2"/><g clip-path="url(#tw-rc-c)"><path '
+    'fill="white"/><circle cx="178" cy="22" r="24" '
+    'fill="black"/></mask></defs><g mask="url(#tw-rc-m)"><path '
+    'class="tw-rc-line" d="M36 12 H164 L188 36 V150 L100 232 L12 150 '
+    'V36 Z" stroke-width="7"/><path class="tw-rc-line" d="M42 30 H158 '
+    'L170 42 V144 L100 209 L30 144 V42 Z" stroke-width="2.6"/><g '
+    'clip-path="url(#tw-rc-c)"><path class="tw-rc-fill" '
     'fill-rule="evenodd" d="M38 46 H86 L98 58 V93 L92 103.5 L98 114 V215 '
-    'H78 V119 L72 110 H60 V215 H38 Z M60 66 V90 H78 V66 Z" '
-    'fill="#b2393c"/><path fill-rule="evenodd" d="M104 58 L116 46 H162 '
-    'V82 H142 V66 H126 V155.7 L142 140.7 V114 H162 V215 H104 Z" '
-    'fill="#b2393c"/></g></g><circle cx="178" cy="22" r="12.5" '
-    'fill="none" stroke="#c4a44a" stroke-width="1.6"/><circle cx="178" '
-    'cy="22" r="4" fill="#c4a44a"/><path d="M190.5 9.5 L203.5 -3.5" '
-    'stroke="#c4a44a" stroke-width="1.6" stroke-linecap="square"/><path '
-    'd="M165.5 34.5 L160 40 M190.5 34.5 L196 40 M165.5 9.5 L160 4" '
-    'stroke="#c4a44a" stroke-width="1.6"/></svg>')
+    'H78 V119 L72 110 H60 V215 H38 Z M60 66 V90 H78 V66 Z"/><path '
+    'class="tw-rc-fill" fill-rule="evenodd" d="M104 58 L116 46 H162 '
+    'V82 H142 V66 H126 V155.7 L142 140.7 V114 H162 V215 H104 Z"/></g></g>'
+    '<circle class="tw-rc-strike" cx="178" cy="22" r="13" '
+    'stroke-width="3.6"/><circle class="tw-rc-dot" cx="178" cy="22" '
+    'r="5.5"/><path class="tw-rc-strike" d="M191 9 L204 -4 M165 35 '
+    'L159.5 40.5 M191 35 L196.5 40.5 M165 9 L159.5 3.5" '
+    'stroke-width="3.6" stroke-linecap="square"/></svg>')
 TOGGLE_DARK = "() => { document.body.classList.toggle('dark'); }"
 DARK_FIRST = (
     "() => { if (!new URLSearchParams(location.search).has('__theme')) "
@@ -132,13 +131,19 @@ CSS = FONT_CSS + """
 .tw-logo { width: 35px; height: 35px; flex: none; }
 .tw-brand h1 { margin: 0; font-size: 1.9rem; font-weight: 600;
   font-family: "Cormorant Garamond", Cormorant, Georgia, serif; }
-.tw-rc { display: inline-flex; align-items: center; gap: .6em;
+.tw-rc { --rc-red: #b2393c; --rc-gold: #86702d;
+  display: inline-flex; align-items: center; gap: .6em;
   padding-left: 0 !important; margin-bottom: 4px;
   font-family: var(--font-mono); font-size: .72rem;
   font-weight: 500; letter-spacing: .3em; text-transform: uppercase;
   color: var(--body-text-color) !important; text-decoration: none; }
 .tw-rc-mark { width: auto; height: 26px; flex: none; }
-.tw-rc-red { color: #b2393c; }
+.dark .tw-rc { --rc-red: #c8474a; --rc-gold: #c4a44a; }
+.tw-rc-red { color: var(--rc-red); }
+.tw-rc-line { fill: none; stroke: var(--rc-red); }
+.tw-rc-fill { fill: var(--rc-red); }
+.tw-rc-strike { fill: none; stroke: var(--rc-gold); }
+.tw-rc-dot { fill: var(--rc-gold); }
 .tw-brand p { margin: 2px 0 0; opacity: .7; font-size: .9em; }
 .tw-status { display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
   font-size: .85em; }

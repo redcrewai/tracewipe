@@ -18,6 +18,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 ### Changed
 
 - The RedCrew logo, the TraceWipe icon and the description in the web interface share the same left edge.
+- The RedCrew logo in the web interface uses heavier lines and brighter dark mode colors, so it stays clear at its small size.
 - `SECURITY.md` states that the separate cleaning process is not a sandbox.
 - The user guide explains what a clean result covers, how often the Stable Diffusion watermark check misses a mark, that C2PA records are not verified, and what `chi2_embed_prob` means.
 

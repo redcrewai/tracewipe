@@ -235,9 +235,23 @@ def test_header_lines_share_a_left_edge(engine: pipeline.Engine) -> None:
     assert f'<div class="tw-name">{webui.LOGO}<h1>TraceWipe</h1></div><p>' \
         in brand
     assert 'viewBox="2 2 28 28"' in webui.LOGO
-    assert 'viewBox="10.25 -14 205.75 254"' in webui.RC_MARK
+    assert 'viewBox="8.5 -14 207.5 254"' in webui.RC_MARK
+    assert 'V36 Z" stroke-width="7"' in webui.RC_MARK
     link = webui.CSS.split(".tw-rc {")[1].split("}")[0]
     assert "padding-left: 0 !important;" in link
+
+
+def test_logo_colors_follow_the_theme() -> None:
+    assert "#" not in webui.RC_MARK.replace("url(#", "")
+    used = set(re.findall(r'class="(tw-rc-\w+)"', webui.RC_MARK))
+    assert used == {"tw-rc-mark", "tw-rc-line", "tw-rc-fill",
+                    "tw-rc-strike", "tw-rc-dot"}
+    for name in used:
+        assert f".{name} {{" in webui.CSS
+    assert ".tw-rc-red { color: var(--rc-red); }" in webui.CSS
+    assert ".tw-rc { --rc-red: #b2393c; --rc-gold: #86702d;" in webui.CSS
+    assert (".dark .tw-rc { --rc-red: #c8474a; --rc-gold: #c4a44a; }"
+            in webui.CSS)
 
 
 def test_theme_uses_only_local_fonts() -> None:
