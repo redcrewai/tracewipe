@@ -77,7 +77,7 @@ Uploads, previews and download copies are kept in a working folder inside your s
 
 If the server ends in another way, for example when its window is closed or the computer loses power, the folder stays on disk, including the original files you uploaded. TraceWipe deletes it the next time the web interface starts, unless the server that left it was started less than a minute before.
 
-TraceWipe keeps the working folder to about 2 GB. When it is full, the previews and download copies of the oldest results are deleted first. Their cleaned files stay in the output folder. If that does not free enough space, new uploads and cleaning are refused until older files are deleted or the server is restarted. The folder can go over the limit by the size of the results of the file being cleaned. Up to 20 requests can wait to be processed. The output folder has no size limit.
+TraceWipe keeps the working folder to about 2 GB. When it is full, the previews and download copies of the oldest results are deleted first. If that does not free enough space, new uploads and cleaning are refused until older files are deleted or the server is restarted. The folder can go over the limit by the size of the results of the file being cleaned. Up to 20 requests can wait to be processed. The output folder has no size limit.
 
 Results whose previews were deleted stay in the **Queue**, and their cleaned files stay in the output folder.
 

@@ -83,13 +83,11 @@ SVG drawings, recognized by their content, not their file name. The cleaned file
 - Comments inside `<style>` elements.
 - Metadata in PNG, JPEG, WebP, GIF, TIFF, BMP, AVIF and HEIC images embedded as `data:` URIs.
 
+**Kept:** the drawing, titles, descriptions, element IDs and links to external files. The linked files are not checked. Links and styles inside the drawing depend on the element IDs. Drawing programs often create them from layer names, so check them for names you do not want to share.
+
 **Kept and reported:** paths to files on a computer or file server, other comments, `data-` attributes, and editor data such as Inkscape's `sodipodi:namedview` and `inkscape:export-filename`, which can contain a file path. Elements and attributes from any other namespace, such as Adobe Illustrator's, count as editor data. These are listed as still present, so a drawing that contains them is marked **Residual data**.
 
-**Kept:** element IDs, because links and styles inside the drawing depend on them. Drawing programs often create them from layer names, so check them for names you do not want to share.
-
 **Reported as not checked:** SVG images embedded in the drawing as `data:` URIs.
-
-**Kept:** the drawing, titles, descriptions and links to external files, which are not checked.
 
 ## Text
 
