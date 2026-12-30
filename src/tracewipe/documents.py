@@ -44,6 +44,7 @@ THREAD_AUTHOR_RE = re.compile(r"tc=\{[0-9A-F-]{36}\}", re.I)
 
 LINE_BREAKS = {"\u2028", "\u2029", "\u0085"}
 HANGUL_FILLERS = {"\u115f", "\u1160", "\u3164", "\uffa0"}
+MONGOLIAN_SELECTORS = {"\u180b", "\u180c", "\u180d", "\u180f"}
 EMOJI_EXTRA = {0x00A9, 0x00AE, 0x203C, 0x2049, 0x3030, 0x303D, 0x3297,
                0x3299}
 KEYCAP_BASES = set("#*0123456789")
@@ -320,9 +321,16 @@ def _is_vs(ch: str) -> bool:
     return 0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF
 
 
+def _is_ignorable(ch: str) -> bool:
+    cp = ord(ch)
+    return (ch in HANGUL_FILLERS
+            or cp in (0x034F, 0x17B4, 0x17B5, 0x2065)
+            or 0xFFF0 <= cp <= 0xFFF8 or 0xE0000 <= cp <= 0xE0FFF)
+
+
 def _is_joined_letter(ch: str) -> bool:
-    return (bool(ch) and ord(ch) >= 0x0590 and ch not in HANGUL_FILLERS
-            and ord(ch) != 0x034F and not _is_vs(ch)
+    return (bool(ch) and ord(ch) >= 0x0590 and not _is_ignorable(ch)
+            and not _is_vs(ch)
             and unicodedata.category(ch)[0] in "LM")
 
 
@@ -331,7 +339,7 @@ def _skipped_ahead(ch: str) -> bool:
             or ch in VISIBLE_FORMAT):
         return False
     return (unicodedata.category(ch) in ("Cf", "Cc") or _is_vs(ch)
-            or ch in HANGUL_FILLERS or ord(ch) == 0x034F)
+            or ch in MONGOLIAN_SELECTORS or _is_ignorable(ch))
 
 
 def _next_kept(text: str) -> list[str]:
@@ -378,7 +386,10 @@ def _classify(ch: str, prev: str, nxt: str,
         if prev and not _is_vs(prev) and _is_cjk(prev):
             return "keep", ch
         return "removed", ""
-    if cat in ("Cf", "Cc") or ch in HANGUL_FILLERS or cp == 0x034F:
+    if ch in MONGOLIAN_SELECTORS and "\u1820" <= prev <= "\u18aa":
+        return "keep", ch
+    if (cat in ("Cf", "Cc") or ch in MONGOLIAN_SELECTORS
+            or _is_ignorable(ch)):
         return "removed", ""
     return "keep", ch
 

@@ -135,6 +135,8 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `tracewipe-detect --json` includes files that do not exist, with an `error` field. Before, they were left out. With several inputs, the output is now always a list.
 - `tracewipe-web` shows a clear error when the port is out of range or in use, when the address does not belong to this computer, or when the output folder is a file.
 
+- Most invisible Unicode characters stayed in cleaned text without being reported, and the result was **Clean**. Every character that Unicode defines as invisible by default is now removed, apart from those that TraceWipe keeps for emoji and for the spelling of some scripts. If you cleaned text, clean the original again.
+
 ### Removed
 
 - The LSB steganography check in `tracewipe-detect`, with the `lsb` and `lsb_note` fields in its JSON output. It rarely found hidden data and also reacted to noisy photos.

@@ -2237,6 +2237,26 @@ def test_text_still_removes_hidden_marks(text: str, expected: str) -> None:
     assert documents.scan_text(text)[0] == expected
 
 
+@pytest.mark.parametrize("hidden", [
+    "\u17b4", "\u180b", "\u180f", "\u2065", "\ufff0", "\U000e0000",
+    "\U000e0080", "\U000e01f0", "\U000e0fff"])
+def test_text_removes_every_ignorable_character(hidden: str) -> None:
+    cleaned, segments = documents.scan_text(f"Quar{hidden}terly")
+    assert cleaned == "Quarterly"
+    assert [s["action"] for s in segments if "code" in s] == ["removed"]
+
+
+def test_text_ignorable_characters_do_not_shield_a_joiner() -> None:
+    assert documents.scan_text(
+        "Quar\u17b4\u200d\u17b4terly")[0] == "Quarterly"
+
+
+@pytest.mark.parametrize("text", [
+    "\u182d\u180b\u1820", "\u1820\u180c\u200d\u1828"])
+def test_text_keeps_mongolian_variation_selectors(text: str) -> None:
+    assert documents.scan_text(text)[0] == text
+
+
 def with_properties(core: str = "", app: str = "",
                     custom: str = "") -> dict[str, bytes]:
     return {
