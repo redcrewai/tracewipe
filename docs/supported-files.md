@@ -95,7 +95,7 @@ SVG drawings, recognized by their content, not their file name. The cleaned file
 
 **Not checked:** comments inside `style` attributes and scripts.
 
-**Reported as not checked:** SVG, AVIF and HEIC images embedded in the drawing as `data:` URIs, and embedded images with a damaged structure.
+**Reported as not checked:** SVG, AVIF and HEIC images embedded in the drawing as `data:` URIs, embedded images with a damaged structure, and image addresses that cannot be read.
 
 ## Text
 

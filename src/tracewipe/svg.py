@@ -2,6 +2,7 @@ import base64
 import binascii
 import importlib
 import re
+import sys
 from collections.abc import Iterator
 from types import ModuleType
 from urllib.parse import unquote_to_bytes
@@ -35,7 +36,19 @@ DATA_TEXT_RE = re.compile(DATA_URI + r"[A-Za-z0-9+/=%\s]+", re.I)
 CSS_TOKEN_RE = re.compile(
     r"\"(?:\\.|[^\"\\])*+\\?(?:\"|\Z)"
     r"|'(?:\\.|[^'\\])*+\\?(?:'|\Z)"
-    r"|url\([^)]*(?:\)|\Z)|/\*(.*?)(?:\*/|\Z)", re.I | re.S)
+    r"|url\((?!\s*[\"'])(?:\\.|[^)\\])*+\\?(?:\)|\Z)"
+    r"|/\*(.*?)(?:\*/|\Z)", re.I | re.S)
+CSS_ESCAPE_RE = re.compile(
+    r"\\(?:([0-9a-f]{1,6})(?:\r\n|[ \t\r\n\f])?|\r\n|[\r\n\f]|(.))", re.I)
+CSS_ADDRESS_RE = re.compile(r"(url\(|[\"'])(.*?)([)\"'])?", re.I | re.S)
+ADDRESS_BREAKS = str.maketrans("", "", "\t\n\r")
+ADDRESS_ENDS = "".join(map(chr, range(33)))
+IMAGE_ADDRESS_RE = re.compile(r"data:image/(?!svg)", re.I)
+UNREAD_SIGNATURES = (b"\0\0\1\0", b"\xff\x0a", b"II+\0", b"MM\0+",
+                     b"\0\0\0\x0cjP  ")
+SVG_ADDRESS = "data:image/svg"
+MEDIA_TYPE_RE = re.compile(r"[\w.+-]+/[\w.+-]+", re.A)
+BASE64_MARK_RE = re.compile(r"; *base64\s*\Z", re.I)
 DOCTYPES = tuple("<!DOCTYPE".encode(encoding) for encoding in (
     "ascii", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"))
 
@@ -192,6 +205,97 @@ def _decode(encoded: bytes) -> bytes | None:
         return None
 
 
+def _css_text(css: str) -> str:
+    def character(match: re.Match[str]) -> str:
+        if match[1] is None:
+            return match[2] or ""
+        code = int(match[1], 16)
+        return (chr(code) if code < 0xD800 or 0xDFFF < code <= sys.maxunicode
+                else "\ufffd")
+
+    return CSS_ESCAPE_RE.sub(character, css)
+
+
+def _looks_like_image(data: bytes) -> bool:
+    if data.startswith(b"BM"):  # also the start of ordinary words
+        return data[15:18] == b"\0\0\0"
+    return (data.startswith(containers.SIGNATURES + UNREAD_SIGNATURES)
+            or data[:2] == b"\0\0" and data[4:8] == b"ftyp")
+
+
+def _is_plain(address: str) -> bool:
+    return (DATA_TEXT_RE.fullmatch(address) is not None
+            and not any(c in address for c in "\t\n\r"))
+
+
+def _plain_address(address: str) -> str | None:
+    """The usual form of a data: address that browsers show as an image."""
+    head, _, body = address.translate(ADDRESS_BREAKS).strip(
+        ADDRESS_ENDS).partition(",")
+    if head[:5].lower() != "data:":
+        return None
+    image = unquote_to_bytes(body.partition("#")[0])
+    if BASE64_MARK_RE.search(head):
+        raw = b"".join(image.split()).rstrip(b"=")
+        try:
+            image = base64.b64decode(raw + b"=" * (-len(raw) % 4),
+                                     validate=True)
+        except binascii.Error:
+            return None
+    if not _looks_like_image(image):
+        return None
+    media_type = MEDIA_TYPE_RE.match(head, 5)
+    return (f"data:{media_type[0] if media_type else ''};base64,"
+            f"{base64.b64encode(image).decode()}")
+
+
+def _plain_token(match: re.Match[str]) -> str:
+    if match[1] is not None:
+        return match[0]
+    start, address, end = CSS_ADDRESS_RE.fullmatch(match[0]).groups("")
+    if _is_plain(address.strip()):
+        return match[0]
+    plain = _plain_address(_css_text(address))
+    return match[0] if plain is None else start + plain + end
+
+
+def _plain_text(text: str, css: bool) -> tuple[str, int]:
+    """The text with usual image addresses, and how many stay unread."""
+    if "data:" not in text.lower() and not any(
+            c in text for c in "\\\t\n\r"):
+        return text, 0
+    if css:
+        text = CSS_TOKEN_RE.sub(_plain_token, text)
+        shown = _css_text(text)
+    else:
+        if not _is_plain(text):
+            text = _plain_address(text) or text
+        shown = text
+    shown = shown.translate(ADDRESS_BREAKS)
+    images = len(IMAGE_ADDRESS_RE.findall(shown)) + (
+        SVG_ADDRESS in shown.lower() and SVG_ADDRESS not in text.lower())
+    read = sum(IMAGE_ADDRESS_RE.match(m[0]) is not None
+               for m in DATA_TEXT_RE.finditer(text))
+    return text, max(0, images - read)
+
+
+def _read_addresses(tree: etree._ElementTree) -> int:
+    unread = 0
+    for el, key, _ in _attributes(tree):
+        value = el.attrib[key]
+        plain, left = _plain_text(
+            value, key == "style" or "url(" in value.lower())
+        unread += left
+        if plain != value:
+            el.attrib[key] = plain
+    for el in _styles(tree):
+        plain, left = _plain_text(el.text, True)
+        unread += left
+        if plain != el.text:
+            el.text = plain
+    return unread
+
+
 def _check_embedded(text: bytes, result: documents.Inspection) -> None:
     for match in DATA_URI_RE.finditer(text):
         image = _decode(match[1])
@@ -200,7 +304,7 @@ def _check_embedded(text: bytes, result: documents.Inspection) -> None:
             result.findings.append(f"Embedded image: "
                                    f"{', '.join(left)[:200]}")
         elif left is None and (IMAGE_URI_RE.match(match[0]) or (
-                image and image.startswith(containers.SIGNATURES))):
+                image and _looks_like_image(image))):
             result.unchecked.append("Embedded image (structure not "
                                     "recognized)")
 
@@ -240,8 +344,11 @@ def _local_paths(tree: etree._ElementTree) -> Iterator[str]:
 def inspect(repo: ModuleType | None, data: bytes) -> documents.Inspection:
     module = _module(repo)
     tree = parse(data)
+    unread = _read_addresses(tree)
     text = etree.tostring(tree, encoding="UTF-8")
     result = documents.Inspection()
+    if unread:
+        result.unchecked.append("Embedded image (address not recognized)")
     for line in module.inspect_svg(text)[2]:
         target = (result.unchecked if line.startswith("svg decode note")
                   else result.findings)
@@ -291,6 +398,7 @@ def inspect(repo: ModuleType | None, data: bytes) -> documents.Inspection:
 def clean(repo: ModuleType | None, data: bytes) -> tuple[bytes, list[str]]:
     module = _module(repo)
     tree = parse(data)
+    _read_addresses(tree)
     notes = []
     metadata = _metadata(tree)
     if metadata:

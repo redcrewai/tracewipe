@@ -141,6 +141,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - PDF files made by saving web pages kept the addresses and times of the captured pages, although web capture information was listed as removed. If you cleaned such files, clean the originals again.
 - PDF files: JPEG images that use the short filter name `/DCT` kept their metadata, and the result was **Clean**. The metadata is now removed.
 - PDF files: images in formats TraceWipe cannot read, such as JBIG2 in scanned documents, were not mentioned. Such files are now **Partly checked**.
+- SVG drawings: images embedded with an unusual address, such as one with the file name `photo(1).png` in it, kept their metadata, and the result was **Clean**. The metadata is now removed. An address TraceWipe cannot read is reported as not checked.
 
 ### Removed
 

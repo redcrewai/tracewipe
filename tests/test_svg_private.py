@@ -2,6 +2,7 @@ import base64
 import io
 import subprocess
 import sys
+import time
 from types import ModuleType
 import pytest
 from PIL import Image
@@ -54,6 +55,111 @@ def test_embedded_image_metadata_is_removed(repo: ModuleType | None,
     assert svg.inspect(repo, cleaned).findings == []
 
 
+def percent(data: bytes) -> str:
+    return "".join(f"%{byte:02X}" for byte in data)
+
+
+PNG = embedded("PNG", "image/png", exif=artist())
+GIF = embedded("GIF", "image/gif", comment=b"janedoe")
+LINK = "<image href='{}'/>"
+STYLE = "<style>rect{{fill:url(\"{}\")}}</style>"
+
+
+@pytest.mark.parametrize("body, uri", [
+    (LINK, PNG.replace(";", ";name=photo(1).png;", 1)),
+    (LINK, PNG.replace(";", ";name=it&#39;s.png;", 1)),
+    (LINK, PNG.replace(";", ";name=&quot;a.png&quot;;", 1)),
+    (LINK, PNG.replace(";base64,", "; base64 ,")),
+    (LINK, PNG.replace("data:", " da&#10;ta:").replace("base", "ba&#9;se")),
+    (LINK, PNG.replace("base64,", "base64,&#10;")),
+    (LINK, GIF.replace(";", f";name={'a' * 300};", 1)),
+    (LINK, "data:image/gif," + percent(base64.b64decode(GIF[22:]))),
+    (LINK, PNG + "#janedoe"),
+    ("<g fill='url({})'/>", PNG.replace(";", ";name=it\\&#39;s.png;", 1)),
+    ("<g style='fill:url(\"{}\")'/>",
+     PNG.replace(";", ";name=photo(1).png;", 1)),
+    (STYLE, PNG.replace(";", ";name=photo(1).png;", 1)),
+    (STYLE, PNG.replace(";", ";name=it's.png;", 1)),
+    (STYLE, PNG.replace(";", ';name=\\"a.png\\";', 1)),
+    (STYLE, PNG.replace("data", "d\\61 ta")),
+    (STYLE, PNG.replace("base64,", "base64,\\\n")),
+    (STYLE, PNG[:60] + "\\\n" + PNG[60:])],
+    ids=["parenthesis", "apostrophe", "quote", "spaces", "line-breaks",
+         "break-after-comma", "long-header", "percent", "fragment",
+         "unquoted-url", "style-attr", "css-parenthesis", "css-apostrophe",
+         "css-quote", "css-escape", "css-line-start", "css-line-inside"])
+def test_unusual_image_addresses_are_cleaned(
+        repo: ModuleType | None, body: str, uri: str) -> None:
+    data = document(body.format(uri))
+    assert any(f.startswith("Embedded image:") or "metadata" in f.lower()
+               for f in svg.inspect(repo, data).findings)
+    cleaned = svg.clean(repo, data)[0]
+    encoded = cleaned.split(b";base64,")[1]
+    image = base64.b64decode(encoded[:min(
+        encoded.find(end) % len(encoded) for end in (b'"', b")", b"&"))])
+    assert b"janedoe" not in image + cleaned
+    with Image.open(io.BytesIO(image)) as im:
+        assert im.size == (8, 8)
+        assert im.convert("RGB").getpixel((0, 0)) == (200, 10, 20)
+    after = svg.inspect(repo, cleaned)
+    assert after.findings == after.unchecked == []
+
+
+@pytest.mark.parametrize("body", [
+    LINK.format("data:image/png;name=a(1);base64,@@@@"),
+    LINK.format("data:image/avif;name=a(1);base64,AAAA"),
+    STYLE.format("d\\61 ta:image/png,janedoe"),
+    LINK.format("da&#10;ta:image/svg+xml;base64,PHN2Zy8+"),
+    LINK.format("data:image/&#10;svg+xml,%3Csvg/%3E")])
+def test_image_addresses_that_cannot_be_read_are_not_called_clean(
+        repo: ModuleType | None, body: str) -> None:
+    cleaned = svg.clean(repo, document(body))[0]
+    assert "Embedded image (address not recognized)" in svg.inspect(
+        repo, cleaned).unchecked
+
+
+@pytest.mark.parametrize("start", [
+    b"\0\0\1\0", b"\xff\x0a", b"II+\0", b"MM\0+", b"\0\0\0\x0cjP  "],
+    ids=["ico", "jpeg-xl", "bigtiff", "tiff", "jpeg-2000"])
+def test_other_images_without_an_image_type_are_not_called_clean(
+        repo: ModuleType | None, start: bytes) -> None:
+    image = base64.b64encode(start + b"janedoe").decode()
+    found = svg.inspect(repo, document(LINK.format(
+        f"data:application/octet-stream;base64,{image}")))
+    assert "Embedded image (structure not recognized)" in found.unchecked
+
+
+def test_embedded_avif_with_another_type_is_not_called_clean(
+        repo: ModuleType | None) -> None:
+    image = base64.b64encode(b"\0\0\0\x20ftypavif" + b"janedoe").decode()
+    for head in ("data:application/octet-stream", "data:x/y;name=a(1)"):
+        found = svg.inspect(repo, document(LINK.format(
+            f"{head};base64,{image}")))
+        assert "Embedded image (structure not recognized)" in found.unchecked
+
+
+@pytest.mark.parametrize("address", [
+    "data:text/csv;charset=utf-8,BMI%3BGr%C3%B6%C3%9Fe%0A21%3B180",
+    "data:,BMW%20rocks%20and%20some%20more%20text#top",
+    "data:,abcdftyp%20hello",
+    "data:text/plain;base64,dGhlIGZ0eXAgYm94IGlz"])
+def test_text_links_that_start_like_an_image_are_not_changed(
+        repo: ModuleType | None, address: str) -> None:
+    cleaned = svg.clean(repo, document(LINK.format(address)))[0]
+    assert address.encode() in cleaned
+    assert svg.inspect(repo, cleaned).unchecked == []
+
+
+def test_other_data_addresses_are_not_changed(
+        repo: ModuleType | None) -> None:
+    data = document("<image href='data:image/svg+xml,%3Csvg/%3E'/>"
+                    "<style>a{src:url(\"data:font/woff;x=(1);base64,AA==\")}"
+                    "</style>")
+    cleaned = svg.clean(repo, data)[0]
+    assert b"data:image/svg+xml,%3Csvg/%3E" in cleaned
+    assert b"data:font/woff;x=(1);base64,AA==" in cleaned
+
+
 @pytest.mark.parametrize("body", [
     f'<image href="{LOCAL}"/>', f'<style>@import url("{LOCAL}");</style>',
     f"<desc>{LOCAL}</desc>"], ids=["link", "style", "description"])
@@ -98,11 +204,23 @@ def test_data_attributes_are_reported(repo: ModuleType | None) -> None:
         "Editor or custom data: data-owner"]
 
 
-@pytest.mark.parametrize("css", ['"\\', "'\\", "url(", "/*", "/**/"])
+@pytest.mark.parametrize("css", ['"\\', "'\\", "url(", "/*", "/**/",
+                                 "url(\\"])
 def test_style_comment_search_does_not_hang(css: str) -> None:
     code = (f"from tracewipe import svg; "
             f"svg._style_comments({css!r} * 200_000)")
     subprocess.run([sys.executable, "-c", code], timeout=20, check=True)
+
+
+@pytest.mark.parametrize("text", [
+    "url(" + " " * 400_000, "url(" * 200_000 + "\\", "\\" * 400_001,
+    "data:" * 100_000, "data:image/png;" * 50_000,
+    "data:image/png;" + " " * 400_000, "url(data:image/png;" * 40_000])
+@pytest.mark.parametrize("css", [True, False])
+def test_image_address_search_does_not_hang(text: str, css: bool) -> None:
+    started = time.process_time()
+    svg._plain_text(text, css)
+    assert time.process_time() - started < 5
 
 
 def test_data_inside_an_embedded_webp_frame_is_removed(
