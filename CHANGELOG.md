@@ -136,6 +136,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - `tracewipe-web` shows a clear error when the port is out of range or in use, when the address does not belong to this computer, or when the output folder is a file.
 
 - Most invisible Unicode characters stayed in cleaned text without being reported, and the result was **Clean**. Every character that Unicode defines as invisible by default is now removed, apart from those that TraceWipe keeps for emoji and for the spelling of some scripts. If you cleaned text, clean the original again.
+- Zero-width joiners stayed between letters of scripts that do not use them, such as Chinese, Japanese, Korean, Hebrew and Thai, and the result was **Clean**. They are now removed.
 
 ### Removed
 

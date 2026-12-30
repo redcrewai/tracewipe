@@ -62,6 +62,15 @@ CONFUSABLES = {
     "\u03a7": "X", "\u03a5": "Y", "\u03bf": "o",
 }
 VIRAMA = 9
+HATAF_POINTS = {"\u05b1", "\u05b2", "\u05b3"}
+METEG = "\u05bd"
+HOLAM_AFTER_VAV = ("\u05d5", "\u200c", "\u05b9")
+SCRIPTS_WITHOUT_JOINERS = (
+    "CJK", "IDEOGRAPHIC", "HIRAGANA", "KATAKANA", "HALFWIDTH", "FULLWIDTH",
+    "HANGUL", "BOPOMOFO", "YI ", "TANGUT", "NUSHU", "HEBREW", "THAI", "LAO",
+    "GEORGIAN", "ARMENIAN", "ETHIOPIC", "CHEROKEE", "LATIN", "GREEK",
+    "CYRILLIC", "MODIFIER", "MATHEMATICAL", "TIBETAN", "RUNIC", "COPTIC",
+    "LISU", "CANADIAN")
 VISIBLE_FORMAT = {
     "\u0600", "\u0601", "\u0602", "\u0603", "\u0604", "\u0605", "\u06dd",
     "\u070f", "\u0890", "\u0891", "\u08e2", "\U000110bd", "\U000110cd"}
@@ -357,7 +366,12 @@ def _keeps_joiner(ch: str, prev: str, nxt: str) -> bool:
         return ch == "\u200d" and _is_emoji(nxt)
     if ch == "\u200d" and prev and unicodedata.combining(prev) == VIRAMA:
         return True
-    return _is_joined_letter(prev) and _is_joined_letter(nxt)
+    if (prev in HATAF_POINTS and nxt == METEG
+            or (prev, ch, nxt) == HOLAM_AFTER_VAV):
+        return True
+    return (_is_joined_letter(prev) and _is_joined_letter(nxt)
+            and not any(unicodedata.name(c, "").startswith(
+                SCRIPTS_WITHOUT_JOINERS) for c in (prev, nxt)))
 
 
 def _classify(ch: str, prev: str, nxt: str,

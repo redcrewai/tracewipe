@@ -2257,6 +2257,37 @@ def test_text_keeps_mongolian_variation_selectors(text: str) -> None:
     assert documents.scan_text(text)[0] == text
 
 
+@pytest.mark.parametrize("text", [
+    "\u8fd9\u200d\u4efd", "\u3053\u200c\u306e", "\uc774\u200d\ubb38",
+    "\u05d4\u200c\u05de", "\u0e2d\u200d\u0e01", "\u10d4\u200c\u10e1",
+    "\u1ea1\u200d\u1ea3", "\uff28\u200d\uff45", "\u8fd9\u200c\u0645",
+    "\U00020000\u200d\U00020001", "\u0f40\u200d\u0f41",
+    "\u16a0\u200c\u16a2", "\u2c81\u200d\u2c83", "\ua4d0\u200c\ua4d1",
+    "\u1401\u200d\u1402"],
+    ids=["chinese", "japanese", "korean", "hebrew", "thai", "georgian",
+         "vietnamese", "fullwidth", "mixed", "rare-ideographs",
+         "tibetan", "runic", "coptic", "lisu", "canadian"])
+def test_text_removes_joiners_from_scripts_that_do_not_join(
+        text: str) -> None:
+    cleaned, segments = documents.scan_text(text)
+    assert cleaned == text[0] + text[2]
+    assert [s["action"] for s in segments if "code" in s] == ["removed"]
+
+
+@pytest.mark.parametrize("text", [
+    "\u0645\u06cc\u200c\u062e", "\u0647\u200d\u0645",
+    "\u0915\u094d\u200c\u0937", "\u0915\u094d\u200d\u0937",
+    "\u09b0\u200d\u09cd\u09af", "\u0dad\u0dca\u200d\u0dc2",
+    "\u179f\u17ca\u200c\u17b8", "\u1820\u200d\u1828",
+    "\u05d0\u05b2\u200d\u05bd", "\u05d0\u05b2\u200c\u05bd",
+    "\u05d5\u200c\u05b9"],
+    ids=["persian", "urdu", "hindi-zwnj", "hindi-zwj", "bengali", "sinhala",
+         "khmer", "mongolian", "hebrew-meteg-zwj", "hebrew-meteg-zwnj",
+         "hebrew-holam"])
+def test_text_keeps_joiners_that_shape_words(text: str) -> None:
+    assert documents.scan_text(text)[0] == text
+
+
 def with_properties(core: str = "", app: str = "",
                     custom: str = "") -> dict[str, bytes]:
     return {
