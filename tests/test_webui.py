@@ -522,6 +522,8 @@ def local_port(tmp_path: Path,
         launch(demo, prevent_thread_lock=True, quiet=True, **kwargs)
 
     monkeypatch.setattr(gr.Blocks, "launch", launch_in_background)
+    monkeypatch.setattr(webui.secrets, "token_urlsafe",
+                        lambda size: "secret-password")
     monkeypatch.setattr(sys, "argv", [
         "tracewipe-web", "--no-browser", "--port", str(port),
         "--output-dir", str(tmp_path / "output")])
@@ -533,12 +535,24 @@ def local_port(tmp_path: Path,
             demo.close(verbose=False)
 
 
+def sign_in(port: int, password: str = "secret-password"
+            ) -> http.client.HTTPResponse:
+    return request(port, "POST", "/login",
+                   f"username=tracewipe&password={password}",
+                   Content_Type="application/x-www-form-urlencoded")
+
+
+def cookie(port: int) -> str:
+    return "; ".join(value.split(";")[0] for value in
+                     sign_in(port).headers.get_all("Set-Cookie"))
+
+
 def post_folder(port: int, host: str, folder: Path) -> int:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     try:
         conn.request("POST", "/gradio_api/call/set_folder",
                      json.dumps({"data": [str(folder)]}),
-                     {"Host": f"{host}:{port}",
+                     {"Host": f"{host}:{port}", "Cookie": cookie(port),
                       "Origin": f"http://{host}:{port}",
                       "Content-Type": "application/json"})
         return conn.getresponse().status
@@ -644,10 +658,12 @@ def test_requests_from_other_websites_are_refused(
         local_port: int, tmp_path: Path, origin: str) -> None:
     folder = tmp_path / "other"
     body = json.dumps({"data": [str(folder)]})
+    signed_in = cookie(local_port)
     for method, path in [("POST", "/gradio_api/call/set_folder"),
                          ("POST", "/gradio_api/upload"),
                          ("GET", "/config")]:
         response = request(local_port, method, path, body, Origin=origin,
+                           Cookie=signed_in,
                            Content_Type="application/json")
         assert response.status == 403
     assert not folder.exists()
@@ -674,7 +690,8 @@ OPENED = {"Sec_Fetch_Site": "cross-site", "Sec_Fetch_Mode": "navigate",
 def test_other_websites_can_only_open_the_page(
         local_port: int, path: str, headers: dict[str, str],
         status: int) -> None:
-    assert request(local_port, "GET", path, **headers).status == status
+    assert request(local_port, "GET", path, Cookie=cookie(local_port),
+                   **headers).status == status
 
 
 @pytest.mark.parametrize("path, passed", [
@@ -708,6 +725,7 @@ def upload(port: int, size: int) -> http.client.HTTPResponse:
             'filename="private.txt"\r\n\r\n' + "x" * size
             + "\r\n--b--\r\n")
     return request(port, "POST", "/gradio_api/upload", body,
+                   Cookie=cookie(port),
                    Content_Type="multipart/form-data; boundary=b")
 
 
@@ -728,7 +746,8 @@ def test_uploads_stop_at_the_storage_limit(
     assert upload(local_port, 3000).status == 200
     assert upload(local_port, 3000).status == 413
     assert upload(local_port, 100).status == 200
-    assert request(local_port, "GET", "/config").status == 200
+    assert request(local_port, "GET", "/config",
+                   Cookie=cookie(local_port)).status == 200
 
 
 def test_uploads_make_room_by_dropping_finished_results(
@@ -815,46 +834,41 @@ def test_every_address_refuses_other_websites(
                                 seen["app_kwargs"]["middleware"]]
 
 
-def test_network_interface_needs_a_new_password_each_time(
+@pytest.mark.parametrize("host", ["192.0.2.1", "127.0.0.1", "localhost"])
+def test_interface_needs_a_new_password_each_time(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str]) -> None:
+        capsys: pytest.CaptureFixture[str], host: str) -> None:
     passwords = set()
     for _ in range(2):
-        user, password = launch_options(tmp_path, monkeypatch,
-                                        "192.0.2.1")["auth"]
+        user, password = launch_options(tmp_path, monkeypatch, host)["auth"]
         shown = capsys.readouterr().out
         assert user in shown and password in shown
         assert len(password) >= 20
         passwords.add(password)
     assert len(passwords) == 2
-    assert launch_options(tmp_path, monkeypatch, "127.0.0.1")["auth"] is None
 
 
-@pytest.fixture
-def as_network(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture(params=[True, False], ids=["local", "network"])
+def any_address(request: pytest.FixtureRequest,
+                monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(webui, "listen_address",
-                        lambda host: ("127.0.0.1", False))
-    monkeypatch.setattr(webui.secrets, "token_urlsafe",
-                        lambda size: "secret-password")
+                        lambda host: ("127.0.0.1", request.param))
 
 
-def test_network_interface_answers_only_after_login(
-        as_network: None, local_port: int) -> None:
-    form = "application/x-www-form-urlencoded"
+def test_interface_answers_only_after_login(
+        any_address: None, local_port: int, tmp_path: Path) -> None:
+    folder = tmp_path / "other"
     for method, path in [("GET", "/config"), ("POST", "/gradio_api/upload"),
-                         ("POST", "/gradio_api/call/on_text")]:
-        assert request(local_port, method, path, "{}",
+                         ("POST", "/gradio_api/call/on_text"),
+                         ("POST", "/gradio_api/call/set_folder"),
+                         ("POST", "/gradio_api/queue/join")]:
+        assert request(local_port, method, path,
+                       json.dumps({"data": [str(folder)]}),
                        Content_Type="application/json").status == 401
-    assert request(local_port, "POST", "/login",
-                   "username=tracewipe&password=wrong",
-                   Content_Type=form).status == 400
-    signed_in = request(local_port, "POST", "/login",
-                        "username=tracewipe&password=secret-password",
-                        Content_Type=form)
-    assert signed_in.status == 200
-    cookie = "; ".join(value.split(";")[0] for value in
-                       signed_in.headers.get_all("Set-Cookie"))
-    assert request(local_port, "GET", "/config", Cookie=cookie).status == 200
+    assert not folder.exists()
+    assert sign_in(local_port, "wrong").status == 400
+    assert request(local_port, "GET", "/config",
+                   Cookie=cookie(local_port)).status == 200
 
 
 @pytest.mark.parametrize("headers, status", [

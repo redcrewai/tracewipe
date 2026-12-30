@@ -64,7 +64,7 @@ Start the web interface, which opens in your browser at <http://127.0.0.1:8765/>
 tracewipe-web
 ```
 
-It accepts connections from this computer only. With another `--host` address, it asks for a user name and password, which are printed when the server starts. The connection is not encrypted, so use this only on a network you trust. See [Privacy and network use](https://docs.redcrew.ai/tracewipe/privacy/).
+Sign in with the user name and password printed when the server starts. The interface accepts connections from this computer only, unless you choose another address with `--host`. The connection is not encrypted, so use another address only on a network you trust. See [Privacy and network use](https://docs.redcrew.ai/tracewipe/privacy/).
 
 Inspect an image from the command line:
 

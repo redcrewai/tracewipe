@@ -12,8 +12,9 @@ Include the installed version (`python -m pip show tracewipe`), the steps to rep
 - A way to make TraceWipe report a file as clean while it still holds metadata of a type TraceWipe says it removes.
 - A way to make TraceWipe change or delete the original file, or overwrite an existing file in the output folder.
 - A way for another computer to reach the web interface, or the files it holds, when it listens on the default address `127.0.0.1`.
+- A way to use the web interface without its password.
 
-On its default address, the web interface accepts connections from this computer only and has no login. With another `--host` address, it asks for the password printed when the server starts. Everyone with the password can use the interface and download the cleaned files, and the connection is not encrypted. This is expected behavior, not a vulnerability.
+The web interface asks for the password printed when the server starts. On its default address, it accepts connections from this computer only. Everyone with the password can use the interface and download the cleaned files, and the connection is not encrypted. This is expected behavior, not a vulnerability.
 
 Files are opened in a separate process with limits on time and memory. The process has the same rights as the user who started TraceWipe, so it is not a sandbox: a file that takes control of it could reach that user's files and network. Open files you suspect are malicious in a virtual machine or a container.
 

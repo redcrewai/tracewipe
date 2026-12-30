@@ -6,11 +6,11 @@
 tracewipe-web
 ```
 
-The interface opens in your browser at <http://127.0.0.1:8765/>. The terminal shows its address and the output folder. Stop it with Ctrl+C. If the port is already in use, choose another one with `--port`.
+The interface opens in your browser at <http://127.0.0.1:8765/>. Sign in with the user name `tracewipe` and the password shown in the terminal, which is new each time the server starts. The terminal also shows the address and the output folder. Stop it with Ctrl+C. If the port is already in use, choose another one with `--port`.
 
 | Option | Default | What it does |
 | --- | --- | --- |
-| `--host ADDR` | `127.0.0.1` | Sets the address to listen on. The default accepts connections from this computer only. Any other address asks for the user name `tracewipe` and the password printed when the server starts. The connection is not encrypted, so use another address only on a network you trust. |
+| `--host ADDR` | `127.0.0.1` | Sets the address to listen on. The default accepts connections from this computer only. The connection is not encrypted, so use another address only on a network you trust. |
 | `--port N` | `8765` | Sets the port to listen on, from 1 to 65535. |
 | `-o`, `--output-dir FOLDER` | `output` in the folder you start it from | Sets the folder where cleaned files are saved when the server starts. You can change it later in the interface. See [Choosing the output folder](#choosing-the-output-folder). |
 | `--repo PATH` | bundled copy | Uses another watermarks-remover installation. See [How it works](how-it-works.md#watermarks-remover). |

@@ -144,6 +144,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - SVG drawings: images embedded with an unusual address, such as one with the file name `photo(1).png` in it, kept their metadata, and the result was **Clean**. The metadata is now removed. An address TraceWipe cannot read is reported as not checked.
 - Small crafted SVG, Excel, Word and TIFF files could keep TraceWipe busy for the full five minutes per file. They are now cleaned faster or refused. TIFF images with more than 2,000 pages are refused, and images in an Office document over 2,000,000,000 pixels in total are reported as not checked.
 - A small crafted file with a very large number of findings could use up the memory and end a scan or the web interface, and the results of the other files were lost. A report now lists up to 1,000 lines of each kind for one file, and then says how many more there are.
+- The web interface now asks for its password on the default address `127.0.0.1` too. Before, another account on the same computer could use it, change the output folder and save files with your rights.
 
 ### Removed
 

@@ -12,4 +12,4 @@ The web interface listens on `127.0.0.1` unless you choose another address with 
 
 The web interface keeps no history of its runs in your browser. Version 1.1.1 and earlier did, and [The web interface](web-interface.md#temporary-files) explains how those records are deleted.
 
-On a local address it has no login. On any other address it asks for the user name `tracewipe` and a password, which is new each time the server starts and is printed in the terminal. Anyone with the password can use the interface and download the cleaned files. The connection is not encrypted, so use it only on a network you trust.
+The web interface asks for the user name `tracewipe` and a password, which is new each time the server starts and is printed in the terminal. On the default address, this keeps out other accounts on the same computer. Anyone with the password can use the interface and download the cleaned files. The connection is not encrypted, so use another address only on a network you trust.

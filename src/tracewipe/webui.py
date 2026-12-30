@@ -902,11 +902,11 @@ def options() -> argparse.Namespace:
     ap = terminal.Parser(
         prog="tracewipe-web",
         description="Web interface for cleaning images, documents and "
-                    "text.")
+                    "text. It asks for the password printed when the "
+                    "server starts.")
     ap.add_argument("--host", default="127.0.0.1", metavar="ADDR",
                     help="address to listen on (default: 127.0.0.1, this "
-                         "computer only). Any other address asks for the "
-                         "password printed when the server starts.")
+                         "computer only)")
     ap.add_argument("--port", default=8765, metavar="N",
                     type=terminal.whole_number(1, 65535),
                     help="port to listen on (default: 8765)")
@@ -935,11 +935,10 @@ def wait(demo: gr.Blocks) -> None:
 
 
 def serve(demo: gr.Blocks, engine: pipeline.Engine, address: str, port: int,
-          login: tuple[str, str] | None, settings: dict[str, Any]) -> None:
+          login: tuple[str, str], settings: dict[str, Any]) -> None:
     screen = terminal.open_screen()
     if screen is None:
-        if login:
-            print(f"Sign in as {login[0]} with the password {login[1]}")
+        print(f"Sign in as {login[0]} with the password {login[1]}")
         print("Press Ctrl+C to stop the server.", flush=True)
         demo.launch(**settings)
         return
@@ -947,9 +946,8 @@ def serve(demo: gr.Blocks, engine: pipeline.Engine, address: str, port: int,
     with screen.busy("Starting the server"):
         demo.launch(quiet=True, prevent_thread_lock=True, **settings)
     facts = [("Address", [f"http://{address}:{port}/"]),
-             ("Output folder", [str(engine.output_dir)])]
-    if login:
-        facts += [("User name", [login[0]]), ("Password", [login[1]])]
+             ("Output folder", [str(engine.output_dir)]),
+             ("User name", [login[0]]), ("Password", [login[1]])]
     screen.facts(facts)
     screen.line()
     screen.line("Press Ctrl+C to stop the server.", "dim")
@@ -971,12 +969,10 @@ def main() -> int:
     os.environ["GRADIO_TEMP_DIR"] = str(engine.uploads)
     gr.set_static_paths([FONTS])
     guard = [Middleware(SameOrigin), Middleware(UploadLimit, engine=engine)]
-    login = None
+    login = (USER_NAME, secrets.token_urlsafe(18))
     if local:
         guard.insert(0, Middleware(TrustedHostMiddleware,
                                    allowed_hosts=[*LOCAL_NAMES, address]))
-    else:
-        login = (USER_NAME, secrets.token_urlsafe(18))
     demo = build_app(engine, allow_folder=local)
     demo.queue(default_concurrency_limit=1, max_size=MAX_WAITING)
     settings = {

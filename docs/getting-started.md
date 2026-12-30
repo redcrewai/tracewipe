@@ -79,7 +79,7 @@ Start the web interface:
 tracewipe-web
 ```
 
-It opens in your browser at <http://127.0.0.1:8765/>. Drop a file onto the **Files** tab, and the result appears on the right. The cleaned file is saved to the folder shown under **Output folder**, which is `output` inside the folder you started from until you change it. [The web interface](web-interface.md) explains each part of the page.
+It opens in your browser at <http://127.0.0.1:8765/>. Sign in with the user name `tracewipe` and the password shown in the terminal. Drop a file onto the **Files** tab, and the result appears on the right. The cleaned file is saved to the folder shown under **Output folder**, which is `output` inside the folder you started from until you change it. [The web interface](web-interface.md) explains each part of the page.
 
 To clean an image from the command line instead:
 
