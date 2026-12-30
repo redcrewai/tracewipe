@@ -38,7 +38,7 @@ JPEG, PNG, WebP, GIF, TIFF and BMP. MPO files are saved as JPEG. Other formats, 
 
 **Not checked:** other custom entries inside other objects.
 
-**Reported as not checked:** JavaScript, page code that cannot be decoded, XFA form data, attachments, including annotation and associated-file attachments, JPEG 2000 images, JPEG images stored inside page code, and images whose filters cannot be decoded.
+**Reported as not checked:** JavaScript, page code that cannot be decoded, XFA form data, attachments, including annotation and associated-file attachments, JPEG 2000 images, JPEG images stored inside page code, and images in formats TraceWipe cannot read, such as JBIG2 in scanned documents.
 
 ## Office documents
 

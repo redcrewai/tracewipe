@@ -503,6 +503,49 @@ def test_pdf_cleans_jpeg_behind_filter_chain(encode: Any,
     assert after.findings == [] and after.unchecked == []
 
 
+@pytest.mark.parametrize(("encode", "filters"), [
+    (bytes, ["/DCT"]),
+    (zlib.compress, ["/Fl", "/DCT"]),
+    (zlib.compress, ["/FlateDecode", "/DCT"]),
+    (zlib.compress, ["/Fl", "/DCTDecode"]),
+    (lambda d: base64.a85encode(d, adobe=True)[2:], ["/A85", "/DCT"]),
+    (lambda d: d.hex().encode() + b">", ["/AHx", "/DCT"])])
+def test_pdf_cleans_jpeg_behind_short_filter_names(
+        encode: Any, filters: list[str]) -> None:
+    jpeg = jpeg_with_exif()
+    data = _pdf_with(lambda w, p: _image(w, p, encode(jpeg), filters))
+    assert any("Exif" in f for f in documents.inspect_pdf(data).findings)
+    cleaned, notes = documents.clean_pdf(data)
+    assert notes == []
+    page = PdfReader(io.BytesIO(cleaned)).pages[0]
+    image = page["/Resources"]["/XObject"]["/Im0"].get_object()
+    decoded = StreamObject.get_data(image)
+    assert image["/Filter"] == "/DCTDecode" and b"Exif" not in decoded
+    with Image.open(io.BytesIO(decoded)) as new, Image.open(
+            io.BytesIO(jpeg)) as old:
+        assert new.tobytes() == old.tobytes()
+    after = documents.inspect_pdf(cleaned)
+    assert after.findings == [] and after.unchecked == []
+
+
+@pytest.mark.parametrize("filters", [
+    ["/JBIG2Decode"], ["/FlateDecode", "/JBIG2Decode"], ["/FooDecode"]])
+def test_pdf_images_with_unread_filters_are_not_clean(
+        filters: list[str]) -> None:
+    data = _pdf_with(lambda w, p: _image(w, p, b"\x00" * 16, filters))
+    cleaned = documents.clean_pdf(data)[0]
+    assert any(filters[-1] in u and "not inspected" in u
+               for u in documents.inspect_pdf(cleaned).unchecked)
+
+
+@pytest.mark.parametrize("name", ["/FlateDecode", "/Fl", "/CCITTFaxDecode"])
+def test_pdf_images_with_known_filters_are_not_called_unchecked(
+        name: str) -> None:
+    data = _pdf_with(lambda w, p: _image(
+        w, p, zlib.compress(bytes(768)), [name]))
+    assert documents.inspect_pdf(data).unchecked == []
+
+
 def test_pdf_undecodable_image_chain_is_not_clean() -> None:
     data = _pdf_with(lambda w, p: _image(
         w, p, b"not ascii85 \xff\xfe", ["/ASCII85Decode", "/DCTDecode"]))

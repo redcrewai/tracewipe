@@ -284,6 +284,11 @@ PAGE_KEYS = {
     "/Annots", "/AA", "/Metadata", "/PieceInfo", "/StructParents", "/ID",
     "/PZ", "/SeparationInfo", "/Tabs", "/TemplateInstantiated",
     "/PresSteps", "/UserUnit", "/VP", "/AF", "/OutputIntents", "/DPart"}
+FILTER_NAMES = {
+    "/AHx": "/ASCIIHexDecode", "/A85": "/ASCII85Decode",
+    "/LZW": "/LZWDecode", "/Fl": "/FlateDecode", "/RL": "/RunLengthDecode",
+    "/CCF": "/CCITTFaxDecode", "/DCT": "/DCTDecode"}
+KNOWN_FILTERS = {*FILTER_NAMES.values(), "/JPXDecode", "/Crypt"}
 COLOR_TEXT_KEYS = ("/Info", "/OutputCondition", "/OutputConditionIdentifier")
 COLOR_NAME_RE = re.compile(
     r"(?:sRGB(?: IEC61966-2[.-]1)?|Adobe RGB \(1998\)|Custom"
@@ -1628,8 +1633,10 @@ def _filters(obj: DictionaryObject) -> list[str]:
     if filt is None:
         return []
     if isinstance(filt, ArrayObject):
-        return [str(_resolved(f)) for f in filt]
-    return [str(filt)]
+        names = [str(_resolved(f)) for f in filt]
+    else:
+        names = [str(filt)]
+    return [FILTER_NAMES.get(name, name) for name in names]
 
 
 def _jpeg_data(obj: Any) -> bytes | None:
@@ -1639,6 +1646,8 @@ def _jpeg_data(obj: Any) -> bytes | None:
     if not filters or filters[-1] != "/DCTDecode" or (
             "/DCTDecode" in filters[:-1]):
         return None
+    # pypdf does not decode the short names
+    obj[NameObject("/Filter")] = ArrayObject(map(NameObject, filters))
     try:
         return obj.get_data()
     except Exception:
@@ -1824,6 +1833,10 @@ def _inspect_pdf_object(ref: tuple[int, int], obj: Any, result: Inspection,
         elif found:
             result.findings.append(f"Embedded JPEG (object {idnum}): "
                                    f"{_listing(found)}")
+    elif _value(obj, "/Subtype") == "/Image" and (
+            unknown := [f for f in filters if f not in KNOWN_FILTERS]):
+        result.unchecked.append(f"Embedded image (object {idnum}, filter "
+                                f"{_short(' '.join(unknown))}) not inspected")
 
 
 def _file_target(obj: DictionaryObject) -> str:
