@@ -807,7 +807,9 @@ def test_other_image_formats_never_reach_their_decoders(
         monkeypatch.setattr(plugin, "_open",
                             lambda self: opened.append(self.format))
     src = write(tmp_path, name, data)
-    with pytest.raises(pipeline.InputError, match="Unsupported file type"):
+    message = ("does not match" if name in ("a.png", "a.jpg")
+               else "Unsupported file type")
+    with pytest.raises(pipeline.InputError, match=message):
         pipeline.clean_file(engine, src, name)
     assert opened == []
 
@@ -820,3 +822,139 @@ def test_every_image_open_names_its_formats() -> None:
     for path in Path(pipeline.__file__).parent.rglob("*.py"):
         for call in path.read_text(encoding="utf-8").split("Image.open(")[1:]:
             assert "IMAGE_FORMATS)" in call[:90], path
+
+
+def test_failed_strip_pass_is_not_listed_as_run(
+        engine: pipeline.Engine, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*_: object, **__: object) -> None:
+        raise RuntimeError("odd")
+
+    monkeypatch.setattr(engine.repo, "clean_image", fail)
+    src = write(tmp_path, "photo.jpg", jpeg_with_exif())
+    r = pipeline.clean_file(engine, src, src.name)
+    assert ("watermarks-remover strip pass", False) in r.layers
+    assert any("pass failed (odd)" in n for n in r.notes)
+
+
+WORD = "application/vnd.openxmlformats-officedocument.wordprocessingml."
+
+
+@pytest.mark.parametrize("name, ctype, expected", [
+    ("a.exe", WORD + "document.main+xml", ".docx"),
+    ("a.xlsx", WORD + "document.main+xml", ".docx"),
+    ("a", WORD + "document.main+xml", ".docx"),
+    ("a.dotx", WORD + "template.main+xml", ".dotx"),
+    ("a.docm", "application/vnd.ms-word.document.macroEnabled.main+xml",
+     ".docm"),
+    ("a.zip", "application/vnd.ms-word.template.macroEnabledTemplate"
+              ".main+xml", ".dotm"),
+    ("a.docm", "application/unknown+xml", ".docm"),
+    ("a.exe", "application/unknown+xml", ".docx")])
+def test_office_extension_follows_the_content(
+        engine: pipeline.Engine, tmp_path: Path, name: str, ctype: str,
+        expected: str) -> None:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for part, data in zip_members(make_docx()).items():
+            zf.writestr(part, data.replace(
+                (WORD + "document.main+xml").encode(), ctype.encode()))
+    src = write(tmp_path, name, buf.getvalue())
+    assert pipeline.clean_file(engine, src, name).saved.suffix == expected
+
+
+def test_rich_text_files_are_refused() -> None:
+    data = b"{\\rtf1\\ansi{\\info{\\author Jane Doe}}Hello}"
+    for name in ("letter.rtf", "letter.txt"):
+        with pytest.raises(pipeline.InputError, match="RTF"):
+            pipeline.detect_kind(data, name)
+
+
+@pytest.mark.parametrize("name, text, markup", [
+    ("page.html", "<p>fragment</p>", True),
+    ("page.txt", "<!DOCTYPE html>\n<html></html>", True),
+    ("page.txt", "<?xml version='1.0'?>\n<!-- a -->\n<html>", True),
+    ("notes.md", "Use the <html> element.", False)])
+def test_html_is_only_partly_checked(engine: pipeline.Engine, tmp_path: Path,
+                                     name: str, text: str,
+                                     markup: bool) -> None:
+    src = tmp_path / name
+    src.write_text(text, encoding="utf-8")
+    result = pipeline.clean_file(engine, src, name, "same", 95)
+    assert result.unchecked == (
+        [pipeline.documents.HTML_UNCHECKED] if markup else [])
+
+@pytest.mark.parametrize("name, data", [
+    ("ru.txt", "\u041f\u0440\u0438\u0432\u0435\u0442".encode("cp1251")),
+    ("sjis.txt", "\u3053\u308c\u306f\u666e\u901a".encode("shift_jis")),
+    ("latin.xml", '<?xml version="1.0" encoding="ISO-8859-1"?>'
+                  "<a>caf\u00e9</a>".encode("latin-1"))])
+def test_text_in_an_unknown_encoding_is_not_changed(
+        engine: pipeline.Engine, tmp_path: Path, name: str,
+        data: bytes) -> None:
+    r = pipeline.clean_file(engine, write(tmp_path, name, data), name)
+    assert r.saved.read_bytes() == data
+    assert r.status == "partial"
+    assert "encoding" in r.unchecked[0]
+
+
+def test_text_keeps_its_encoding(engine: pipeline.Engine,
+                                 tmp_path: Path) -> None:
+    text = '<?xml version="1.0" encoding="UTF-16"?><a>caf\u00e9{}b</a>'
+    data = text.format("\u200b").encode("utf-16")
+    r = pipeline.clean_file(engine, write(tmp_path, "u.xml", data), "u.xml")
+    assert r.saved.read_bytes() == text.format("").encode("utf-16")
+    assert r.clean
+
+
+@pytest.mark.parametrize("fmt, choice", [("TIFF", "same"), ("GIF", "png")])
+def test_lost_pages_are_not_clean(engine: pipeline.Engine, tmp_path: Path,
+                                  fmt: str, choice: str) -> None:
+    pages = [Image.new("L", (30, 20), i * 60) for i in range(4)]
+    buf = io.BytesIO()
+    pages[0].save(buf, fmt, save_all=True, append_images=pages[1:])
+    src = write(tmp_path, "scan", buf.getvalue())
+    r = pipeline.clean_file(engine, src, "scan", choice)
+    assert r.status == "partial"
+    assert any("first of 4 pages" in line for line in r.unchecked)
+
+
+@pytest.mark.parametrize("name, data", [
+    ("cut.jpg", jpeg_with_exif()[:300]),
+    ("cut.bin", jpeg_with_exif()[:300]),
+    ("cut.pdf", b"\x00\xff" * 50)])
+def test_damaged_file_is_not_called_unsupported(name: str,
+                                                data: bytes) -> None:
+    with pytest.raises(pipeline.DamagedError, match="damaged"):
+        pipeline.detect_kind(data, name)
+
+
+
+def test_pdf_item_that_stays_is_not_listed_as_removed(
+        tmp_path: Path) -> None:
+    kept = "File path in object {}: C:\\Users\\jane\\a.pdf (retained)"
+    result = pipeline.Result(
+        name="a.pdf", kind="pdf", label="PDF document", input_bytes=1,
+        output_bytes=1, changed=True, saved=tmp_path, download=tmp_path,
+        before=["Document information (object 1): Author: Jane",
+                kept.format(7)],
+        after=[kept.format(4)], notes=[], layers=[], facts=[], elapsed_ms=1)
+    assert result.removed == [
+        "Document information (object 1): Author: Jane"]
+    assert result.status == "residual"
+
+
+def test_output_folder_cannot_be_a_file(engine: pipeline.Engine,
+                                        tmp_path: Path) -> None:
+    path = write(tmp_path, "photo.jpg", b"x")
+    with pytest.raises(pipeline.InputError, match="is a file, not a folder"):
+        pipeline.set_output_dir(engine, str(path))
+
+
+def test_shown_text_marks_are_limited(engine: pipeline.Engine) -> None:
+    count = pipeline.MAX_SEGMENTS + 50
+    r = pipeline.clean_text(engine, "\u200b" * count + "x")
+    assert r.cleaned_text == "x"
+    assert any(line.startswith(f"{count} ") for line in r.before)
+    assert len(r.segments) == pipeline.MAX_SEGMENTS + 1
+    assert "not shown" in r.segments[-1]["text"]

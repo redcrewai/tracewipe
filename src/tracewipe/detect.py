@@ -6,23 +6,28 @@ import importlib
 import importlib.util
 import io
 import json
+import math
 import os
 import re
+import shutil
 import struct
 import sys
 import tempfile
-from collections.abc import Iterator
-from math import erf, sqrt
+import warnings
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
-from typing import Any, TextIO
+from typing import Any, NamedTuple
 import numpy as np
 from PIL import ExifTags, Image, ImageCms, IptcImagePlugin
-from tracewipe import __version__, containers
+from tracewipe import containers, terminal
+from tracewipe.terminal import emit, use_utf8_stdout
 from tracewipe.worker import Worker
 
 MAX_FRAME_PIXELS = 100_000_000
 Image.MAX_IMAGE_PIXELS = MAX_FRAME_PIXELS
+warnings.filterwarnings("ignore", category=Image.DecompressionBombWarning)
 
 VENDOR_DIR = (Path(__file__).resolve().parent / "_vendor"
               / "watermarks_remover")
@@ -33,9 +38,14 @@ IMWATERMARK_HINT = ("skipped (optional decoder not installed, see "
                     "Optional components in Getting started)")
 NO_DECODER_NOTE = ("Not run: the Stable Diffusion watermark check. Its "
                    "optional decoder is not installed.")
+NOTHING_FOUND = re.compile(r"^no |\bhas no metadata\b")
+SYNTHID_OFF = "not scored (pass --synthid-dir to enable)"
+SYNTHID_FAILED = ("could not be scored. Check --synthid-dir and --repo, or "
+                  "see --json for the reason")
+SYNTHID_ERROR = "SynthID scorer inconclusive: "
 MIN_WATERMARK_PIXELS = 256 * 256
-SD_V1_BITS = 136
-SDXL_LENGTH = 48
+MAX_LATER_PIXELS = 100_000_000
+LATER_MATCH = 0.9
 
 SENSITIVE_EXIF = {
     "BodySerialNumber": "camera serial number",
@@ -56,6 +66,9 @@ SENSITIVE_EXIF = {
     "OffsetTimeOriginal": "timezone offset",
     "XPAuthor": "author (Windows)",
     "XPComment": "comment (Windows)",
+    "XPTitle": "title (Windows)",
+    "XPSubject": "subject (Windows)",
+    "XPKeywords": "keywords (Windows)",
     "UserComment": "user comment",
     "ImageDescription": "description",
 }
@@ -67,8 +80,21 @@ XMP_KEYS = (
     "SerialNumber", "LensSerialNumber", "ImageUniqueID", "GPSLatitude",
     "GPSLongitude", "Headline", "description", "title", "subject",
     "CreateDate", "ModifyDate", "MetadataDate", "Label", "Rating",
-    "DigImageGUID",
+    "DigImageGUID", "OwnerName", "CameraOwnerName", "BodySerialNumber",
+    "AISystemUsed", "AISystemVersionUsed", "AIPromptInformation",
+    "AIPromptWriterName", "Software",
 )
+XMP_LABELS = {
+    "creator": "creator", "rights": "copyright", "Credit": "credit",
+    "Source": "source", "Owner": "owner", "OwnerName": "owner",
+    "CameraOwnerName": "owner", "SerialNumber": "camera serial number",
+    "BodySerialNumber": "camera serial number",
+    "LensSerialNumber": "lens serial number",
+    "ImageUniqueID": "unique image ID", "Headline": "headline",
+    "description": "description", "title": "title", "subject": "subject",
+}
+XMP_AI_FIELDS = ("AISystemUsed", "AISystemVersionUsed",
+                 "AIPromptInformation", "AIPromptWriterName")
 
 IPTC_NAMES = {
     (1, 90): "CodedCharacterSet", (2, 5): "ObjectName",
@@ -108,41 +134,101 @@ IJG_LUMA = np.array([
     18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92,
     49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
 ], dtype=float)
+
+
+class PixelMark(NamedTuple):
+    name: str
+    key: str
+    bits: list[int]
+    needed: float
+
+
+def _text_bits(text: bytes) -> list[int]:
+    return np.unpackbits(np.frombuffer(text, np.uint8)).tolist()
+
+
+SD_V1_BITS = _text_bits(b"StableDiffusionV1")
+SD_V2_BITS = _text_bits(b"SDV2")
 SDXL_BITS = [int(b) for b in
              bin(0b101100111110110010010000011110111011000110011110)[2:]]
+FLUX_BITS = [int(b) for b in
+             bin(0b001010101111111010000111100111001111010100101110)[2:]]
+PIXEL_MARKS = (
+    PixelMark("Stable Diffusion", "sd_v1_bit_match", SD_V1_BITS, 0.75),
+    PixelMark("Stable Diffusion 2", "sd_v2_bit_match", SD_V2_BITS, 1),
+    PixelMark("SDXL", "sdxl_bit_match", SDXL_BITS, 0.85),
+    PixelMark("FLUX", "flux_bit_match", FLUX_BITS, 0.85))
 
-AI_TEXT_KEYS = ("parameters", "prompt", "workflow", "sd-metadata",
-                "invokeai_metadata", "dream", "generation_data",
-                "negative_prompt", "comfy")
-AI_TOOL_RE = re.compile(
-    r"stable.?diffusion|sdxl|sd_xl|midjourney|dall.?e|firefly|imagen|"
-    r"gemini|chatgpt|openai|flux|comfyui|automatic1111|invokeai|novelai|"
-    r"leonardo|ideogram|runway|kling|grok|trainedAlgorithmicMedia|"
-    r"compositeWithTrainedAlgorithmicMedia|sd\.?next|Negative prompt:|"
-    r"Steps: \d+,[^\n]{0,200}?Sampler:", re.I)
+AI_TEXT_KEYS = {"sd-metadata", "invokeai_metadata", "negative_prompt"}
+AI_SETTINGS_KEYS = {"parameters", "prompt", "workflow", "dream",
+                    "generation_data", "comfy"}
+AI_SETTINGS_RE = re.compile(
+    r"\"class_type\"\s*:|\"last_node_id\"\s*:|"
+    r"\b(?:negative[ _]?prompt|cfg[ _]?scale)\"?\s*:|"
+    r"\"sampler(?:_?name)?\"\s*:|"
+    r"-s ?\d+\b[^\n]{0,200}? -C ?\d", re.I)
+AI_NAMES = (r"\b(?:firefly|imagen|gemini|flux|leonardo|ideogram|runway|"
+            r"kling|grok|claude)\b")
+AI_PRODUCTS = (
+    r"(?:stable.?diffusion|sdxl|sd_xl|midjourney|chatgpt|openai|comfyui|"
+    r"\bdall[^a-z0-9]{0,2}e(?:\b|[ _-]?\d)|adobe firefly|leonardo[. ]ai\b|"
+    r"automatic1111|invokeai|novelai|sd\.?next)")
+AI_CAPTION_RE = re.compile(
+    r"trainedAlgorithmicMedia|compositeWithTrainedAlgorithmicMedia|"
+    r"compositeSynthetic|Negative prompt:|"
+    r"Steps: \d+,[^\n]{0,200}?Sampler:|generated (?:by|with) ai\b|"
+    r"(?:(?:created|made|edited) (?:with|using)|"
+    r"generated (?:by|with|using)) (?:(?:google |adobe )?" + AI_NAMES
+    + r"|google ai\b)|(?:created|made|edited|generated) "
+    r"(?:by|with|using) " + AI_PRODUCTS
+    + r"|\A\s*" + AI_PRODUCTS + r"(?:[ v]*[\d.]+)?\s*\Z", re.I)
+AI_TOOL_RE = re.compile(AI_CAPTION_RE.pattern + "|" + AI_PRODUCTS, re.I)
+AI_FIELD_RE = re.compile(AI_TOOL_RE.pattern + "|" + AI_NAMES, re.I)
+AI_FIELDS = {"software", "processingsoftware", "creatortool", "creator_tool"}
+AI_TEXT_FIELDS = {"software", "creator"}
+CAPTION_FIELDS = {
+    "caption", "comment", "description", "headline", "imagedescription",
+    "keywords", "objectname", "photoshop", "subject", "title",
+    "usercomment", "xpcomment", "xpkeywords", "xpsubject", "xptitle"}
+PRODUCT_HITS_RE = re.compile(r"AI generator \((.*)\)")
+PLAIN_PATH_RE = re.compile(r"[\w .:/\\~+-]+")
+C2PA_TAG = 52545
+C2PA_UUID = bytes.fromhex("00110010800000aa00389b71")
+C2PA_TYPE = b"c2pa" + C2PA_UUID
+C2PA_MANIFESTS = {kind + C2PA_UUID
+                  for kind in (b"c2ma", b"c2um", b"c2cm", b"c2md")}
+C2PA_FINDING_RE = re.compile(
+    r"c2pa|jumb|contentcredentials|contentauth", re.I)
+AI_EVIDENCE_RE = re.compile(
+    r"trainedAlgorithmicMedia|compositeSynthetic|aigc|ai generat"
+    r"|generated by ai|openai|anthropic|synthid", re.I)
+COMFY_RE = re.compile(r"\s*(?:prompt|workflow):\s*\{")
+STEALTH_ALPHA = (b"stealth_pnginfo", b"stealth_pngcomp")
+STEALTH_MARKS = (*STEALTH_ALPHA, b"stealth_rgbinfo", b"stealth_rgbcomp")
+C2PATOOL_FOUND = "c2patool reports"
+BATCH_SKIPPED = ("was not run, because the path of the temporary folder has "
+                 "special characters")
+BYTE_SCAN = "byte-scan C2PA markers: "
+HITS_RE = re.compile(r"((?:JPEG|WebP|PNG|GIF|TIFF tag|BMP trailing) ?"
+                     r"[\w ]*: )(?!not fully)(.*?)(; AI generator .*)?")
+C2PA_HITS = {"c2pa", "contentcredentials", "contentauth"}
+WEAK_HITS = {"claude", "openai", "anthropic", "synthid", "generated by",
+             "jumb", "c2ma", "cai:", "digitalsourcetype",
+             "http://ns.adobe.com/xmp/instanceid/"}
 EXIF_TEXT_TAGS = {0x9286, 0x9C9B, 0x9C9C, 0x9C9D, 0x9C9E, 0x9C9F}
 TEXT_LIMIT = 2000
 XMP_PACKET_RE = re.compile(rb"<(x:xmpmeta|rdf:RDF)")
-UNSAFE_OUTPUT_RE = re.compile(
-    "[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
 
 
-def use_utf8_stdout() -> None:
-    for stream in (sys.stdout, sys.stderr):
-        if isinstance(stream, io.TextIOWrapper):
-            stream.reconfigure(encoding="utf-8", errors="replace")
+def _is_blocked(program: str | None) -> bool:
+    return (os.name == "nt" and program is not None
+            and program.lower().endswith((".bat", ".cmd"))
+            and not PLAIN_PATH_RE.fullmatch(tempfile.gettempdir()))
 
 
-def printable(text: str) -> str:
-    return UNSAFE_OUTPUT_RE.sub(
-        lambda m: (f"\\x{ord(m[0]):02x}" if m[0] < "\u0100"
-                   else f"\\u{ord(m[0]):04x}"), text)
-
-
-def emit(text: str = "", file: TextIO | None = None) -> None:
-    body = text.lstrip("\n")
-    print("\n" * (len(text) - len(body)) + printable(body), file=file,
-          flush=True)
+def _find_tool(name: str) -> str | None:
+    program = shutil.which(name)
+    return None if _is_blocked(program) else program
 
 
 def load_repo(repo_arg: str | None) -> tuple[ModuleType | None, str]:
@@ -153,7 +239,9 @@ def load_repo(repo_arg: str | None) -> tuple[ModuleType | None, str]:
             if str(scripts) not in sys.path:
                 sys.path.insert(0, str(scripts))
             try:
-                return importlib.import_module("image_meta"), str(scripts)
+                repo = importlib.import_module("image_meta")
+                vars(repo)["which"] = _find_tool
+                return repo, str(scripts)
             except Exception as e:
                 return None, (f"failed to import watermarks-remover from "
                               f"{scripts}: {e}")
@@ -176,9 +264,10 @@ def _clean(v: Any, limit: int = 300) -> Any:
         return [_clean(x, limit) for x in v]
     if hasattr(v, "numerator") and hasattr(v, "denominator"):
         try:
-            return float(v)
+            number = float(v)
         except ZeroDivisionError:
             return None
+        return number if math.isfinite(number) else None
     s = str(v)
     return s if len(s) <= limit else s[:limit] + "\u2026"
 
@@ -189,6 +278,8 @@ def _gps_to_deg(vals: Any, ref: Any) -> float | None:
     except (TypeError, ValueError, ZeroDivisionError):
         return None
     deg = d + m / 60 + s / 3600
+    if not math.isfinite(deg):
+        return None
     return -deg if ref in ("S", "W") else deg
 
 
@@ -221,8 +312,12 @@ def _exif_section(img: Image.Image, meta: dict[str, Any],
     if not exif:
         return
     out: dict[str, Any] = {}
+    texts: dict[str, str] = {}
     for k, v in exif.items():
-        out[ExifTags.TAGS.get(k, f"0x{k:04x}")] = _exif_text(k, v)
+        tag = ExifTags.TAGS.get(k, f"0x{k:04x}")
+        out[tag] = _exif_text(k, v)
+        if isinstance(v, str):
+            texts[tag] = v
     for ifd_id in (ExifTags.IFD.Exif, ExifTags.IFD.Interop):
         try:
             items = exif.get_ifd(ifd_id).items()
@@ -232,6 +327,8 @@ def _exif_section(img: Image.Image, meta: dict[str, Any],
             tag = ExifTags.TAGS.get(k, f"0x{k:04x}")
             out[tag] = ("<MakerNote present>" if tag == "MakerNote"
                         else _exif_text(k, v))
+            if isinstance(v, str) and tag != "InteropIndex":
+                texts[tag] = v
     try:
         gps = exif.get_ifd(ExifTags.IFD.GPSInfo)
     except EXIF_ERRORS:
@@ -247,10 +344,16 @@ def _exif_section(img: Image.Image, meta: dict[str, Any],
                 "map": f"https://maps.google.com/?q={lat:.6f},{lon:.6f}"}
             flags.append(f"GPS location embedded: {lat:.5f}, {lon:.5f}")
         meta["gps"] = g
+    if (ExifTags.IFD.GPSInfo in exif and set(gps) != {0}
+            and "decoded" not in meta.get("gps", {})):
+        flags.append("EXIF GPS data without a readable position")
     for tag, label in SENSITIVE_EXIF.items():
         if out.get(tag) not in (None, "", " "):
             preview = " ".join(str(out[tag]).split())[:120]
             flags.append(f"EXIF {label}: {preview}")
+    flags += [f"EXIF {tag}: {' '.join(v.split())[:120]}"
+              for tag, v in texts.items()
+              if v.strip() and tag not in SENSITIVE_EXIF]
     if "MakerNote" in out:
         flags.append("EXIF MakerNote present (vendor block; often holds "
                      "serials/internal IDs)")
@@ -307,6 +410,9 @@ def _xmp_section(img: Image.Image, data: bytes, meta: dict[str, Any],
             if val:
                 found.setdefault(key, []).append(val[:200])
     meta["xmp"] = {"size": len(xmp), "fields": found}
+    if statement := AI_CAPTION_RE.search(xmp):
+        meta["xmp"]["ai_statement"] = statement[0]
+    before = len(flags)
     for k in ("DocumentID", "InstanceID", "OriginalDocumentID"):
         if k in found:
             flags.append(f"XMP {k} (tracks the file across edits): "
@@ -314,10 +420,18 @@ def _xmp_section(img: Image.Image, data: bytes, meta: dict[str, Any],
     if "DigImageGUID" in found:
         flags.append(f"XMP DigImageGUID (unique image or job ID the issuing "
                      f"service can trace): {found['DigImageGUID'][0]}")
+    place = [found[k][0] for k in ("GPSLatitude", "GPSLongitude")
+             if k in found]
+    if place:
+        flags.append(f"XMP GPS location: {' '.join(place)}")
+    flags += [f"XMP {label}: {found[k][0]}"
+              for k, label in XMP_LABELS.items() if k in found]
     if "CreatorTool" in found:
         flags.append(f"XMP CreatorTool: {found['CreatorTool'][0]}")
     if "History" in found:
         flags.append("XMP edit history present")
+    if len(flags) == before:
+        flags.append(f"XMP metadata present ({len(xmp):,} characters)")
 
 
 def _iptc_section(img: Image.Image, meta: dict[str, Any],
@@ -369,7 +483,8 @@ def extract_metadata(img: Image.Image,
     if text:
         meta["text_chunks"] = text
         for k in text:
-            if str(k).lower() in PROMPT_KEYS:
+            if str(k).lower() in PROMPT_KEYS or (
+                    img.format == "PNG" and isinstance(text[k], str)):
                 flags.append(f"text chunk '{k}': {str(text[k])[:120]}")
     if img.format == "JPEG" and b"Photoshop 3.0\x00" in data:
         meta["photoshop_irb"] = True
@@ -500,66 +615,57 @@ def _load_max_dct() -> Any:
     return module.EmbedMaxDct
 
 
-def _invisible_watermark(arr: np.ndarray,
-                         flags: list[str]) -> dict[str, Any] | str:
+def _read_mark(blocks: np.ndarray, length: int) -> np.ndarray:
+    return np.array([blocks[i::length].mean() * 255 > 127
+                     for i in range(length)])
+
+
+def _invisible_watermark(arr: np.ndarray, flags: list[str],
+                         least: float = 0) -> dict[str, Any] | str:
     if not HAS_IMWATERMARK:
         return IMWATERMARK_HINT
-    if arr.shape[0] * arr.shape[1] < MIN_WATERMARK_PIXELS:
+    blocks = (arr.shape[0] // 8) * (arr.shape[1] // 8)
+    if (arr.shape[0] * arr.shape[1] < MIN_WATERMARK_PIXELS
+            or blocks < len(SD_V1_BITS)):
         return ("skipped (image smaller than 256 × 256 pixels, the "
                 "decoder's minimum)")
     try:
-        embed = _load_max_dct()
-        bgr = arr[:, :, ::-1].copy()
-        bits = embed(watermarks=[], wmLen=SD_V1_BITS).decode(bgr)
-        msg = np.packbits(bits).tobytes()
-        res: dict[str, Any] = {"sd_v1": msg.decode("latin1", "replace")}
-        if msg.startswith(b"StableDiffusionV1") or b"SDV2" in msg[:4]:
-            flags.append(f"Stable Diffusion invisible watermark decoded: "
-                         f"{msg[:17]!r}")
-        bits = list(embed(watermarks=[], wmLen=SDXL_LENGTH).decode(bgr))
-        match = sum(int(a) == b
-                    for a, b in zip(bits, SDXL_BITS, strict=False)) / 48
-        res["sdxl_bit_match"] = round(match, 3)
-        if match >= 0.9:
-            flags.append(f"SDXL invisible watermark likely ({match:.0%} "
-                         f"bit match)")
+        decoder = _load_max_dct()(watermarks=[], wmLen=blocks)
+        read = decoder.decode(arr[:, :, ::-1].copy())
+        text = np.packbits(_read_mark(read, len(SD_V1_BITS))).tobytes()
+        res: dict[str, Any] = {"sd_v1": text.decode("latin1", "replace")}
+        for mark in PIXEL_MARKS:
+            match = float(np.mean(
+                _read_mark(read, len(mark.bits)) == mark.bits))
+            res[mark.key] = round(match, 3)
+            if match >= max(mark.needed, least):
+                how = ("decoded" if match == 1
+                       else f"likely ({match:.0%} bit match)")
+                flags.append(f"{mark.name} invisible watermark {how}")
         return res
     except Exception as e:
         return f"error: {e}"
 
 
-def _lsb_stats(arr: np.ndarray) -> dict[str, dict[str, float]]:
-    chans: dict[str, dict[str, float]] = {}
-    for ci, cname in enumerate("RGB"):
-        c = arr[:, :, ci].ravel()
-        hist = np.bincount(c, minlength=256).astype(float)
-        even, odd = hist[0::2], hist[1::2]
-        exp = (even + odd) / 2
-        mask = exp > 5
-        chi = float(np.sum((even[mask] - exp[mask]) ** 2 / exp[mask]))
-        dof = int(mask.sum()) - 1
-        if dof > 0:
-            z = (((chi / dof) ** (1 / 3) - (1 - 2 / (9 * dof)))
-                 / sqrt(2 / (9 * dof)))
-            p_embed = 1 - 0.5 * (1 + erf(z / sqrt(2)))
-        else:
-            p_embed = 0.0
-        chans[cname] = {"lsb_ones_ratio": round(float(np.mean(c & 1)), 4),
-                        "chi2_embed_prob": round(p_embed, 3)}
-    return chans
+def is_pixel_mark(line: str) -> bool:
+    return line.startswith(tuple(f"{mark.name} invisible watermark "
+                                 for mark in PIXEL_MARKS))
+
+
+def eight_bit(img: Image.Image) -> Image.Image:
+    if not img.mode.startswith("I;16"):
+        return img
+    values = np.asarray(img).astype(np.uint32)
+    return Image.fromarray(((values * 255 + 32767) // 65535)
+                           .astype(np.uint8))
 
 
 def pixel_analysis(img: Image.Image) -> tuple[dict[str, Any], list[str]]:
+    img = eight_bit(img)
     out: dict[str, Any] = {}
     flags: list[str] = []
     arr = np.asarray(img.convert("RGB"))
     out["invisible_watermark"] = _invisible_watermark(arr, flags)
-    out["lsb"] = _lsb_stats(arr)
-    if (img.format != "JPEG" and all(
-            v["chi2_embed_prob"] > 0.99 for v in out["lsb"].values())):
-        out["lsb_note"] = ("LSB pairs are balanced, consistent with LSB "
-                           "steganography (weak heuristic: "
-                           "grainy/noisy photos trigger it too)")
     gray = img.convert("L")
     g = np.asarray(gray.resize((9, 8), Image.Resampling.LANCZOS),
                    dtype=float)
@@ -573,40 +679,297 @@ def pixel_analysis(img: Image.Image) -> tuple[dict[str, Any], list[str]]:
     return out, flags
 
 
-def ai_hints(meta: dict[str, Any]) -> list[str]:
+def stealth_mark(img: Image.Image) -> bytes:
+    if img.mode not in ("RGB", "RGBA"):
+        return b""
+    width, height = img.size
+    length = len(STEALTH_MARKS[0])
+    columns = min(width, -(-length * 8 // height))
+    lowest = np.asarray(img.crop((0, 0, columns, height))) & 1
+    planes = [lowest[..., :3].transpose(1, 0, 2)]
+    if img.mode == "RGBA":
+        planes.append(lowest[..., 3].T)
+    return next((text for plane in planes
+                 if (text := np.packbits(plane.ravel()[:length * 8])
+                     .tobytes()) in STEALTH_MARKS), b"")
+
+
+def _names_ai(name: str, value: Any,
+              fields: set[str]) -> re.Match[str] | None:
+    lower = name.lower()
+    pattern = (AI_FIELD_RE if lower in fields
+               else AI_CAPTION_RE if lower in CAPTION_FIELDS
+               else AI_TOOL_RE)
+    values = value if isinstance(value, list) else [value]
+    return pattern.search("\n".join(map(str, values)))
+
+
+def ai_hints(meta: dict[str, Any],
+             full: dict[Any, Any] | None = None) -> list[str]:
     hints = []
     for k, v in (meta.get("text_chunks") or {}).items():
-        if str(k).lower() in AI_TEXT_KEYS or AI_TOOL_RE.search(str(v)):
+        key = str(k).lower()
+        if full and isinstance(full.get(k), str):
+            v = full[k]
+        if (key in AI_TEXT_KEYS or _names_ai(key, v, AI_TEXT_FIELDS)
+                or (key in AI_SETTINGS_KEYS
+                    and AI_SETTINGS_RE.search(str(v)))):
             hints.append(f"AI generation data in '{k}' chunk")
-    for src in ("exif", "xmp"):
-        blob = json.dumps(meta.get(src) or {}, default=str)
-        mm = AI_TOOL_RE.search(blob)
-        if mm:
-            hints.append(f"{src.upper()} names an AI generator/source: "
-                         f"'{mm.group(0)}'")
+    sources = {"EXIF": meta.get("exif") or {},
+               "XMP": (meta.get("xmp") or {}).get("fields", {}),
+               "IPTC": meta.get("iptc") or {}}
+    for src, values in sources.items():
+        matches = (_names_ai(str(k), v, AI_FIELDS)
+                   for k, v in values.items())
+        mm = next(filter(None, matches), None)
+        name = (mm.group(0) if mm else src == "XMP"
+                and (meta.get("xmp") or {}).get("ai_statement"))
+        if name:
+            hints.append(f"{src} names an AI generator/source: '{name}'")
+    hints += [f"AI generation data in EXIF {k}"
+              for k, v in sources["EXIF"].items()
+              if COMFY_RE.match(str(v)) or AI_SETTINGS_RE.search(str(v))]
+    hints += [f"XMP {k}: {sources['XMP'][k][0]}"
+              for k in XMP_AI_FIELDS if k in sources["XMP"]]
     return hints
+
+
+def _box_end(data: bytes, start: int, limit: int) -> int:
+    size = int.from_bytes(data[start:start + 4], "big")
+    return start + size if 8 <= size <= limit - start else 0
+
+
+def _superbox(data: bytes, start: int, end: int) -> tuple[bytes, int]:
+    body = _box_end(data, start + 8, end)
+    if (data[start + 4:start + 8] != b"jumb" or body < start + 33
+            or data[start + 12:start + 16] != b"jumd"):
+        return b"", 0
+    return data[start + 16:start + 32], body
+
+
+def _is_c2pa_store(data: bytes) -> bool:
+    end = _box_end(data, 0, len(data))
+    kind, start = _superbox(data, 0, end)
+    if kind != C2PA_TYPE:
+        return False
+    found = False
+    while start < end:
+        stop = _box_end(data, start, end)
+        if not stop:
+            return False
+        found |= _superbox(data, start, stop)[0] in C2PA_MANIFESTS
+        start = stop
+    return found
+
+
+def _jpeg_c2pa(data: bytes) -> list[bytes]:
+    boxes: list[list[bytes]] = []
+    latest: dict[bytes, list[bytes]] = {}
+    for s in _jpeg_segments(data)[0]:
+        part = data[s["offset"] + 4:s["offset"] + 2 + s["length"]]
+        if s["marker"] != "APP11" or not part.startswith(b"JP"):
+            continue
+        box = latest.get(part[2:4])
+        if box and int.from_bytes(part[4:8], "big") > len(box):
+            box.append(part[16:])
+        else:
+            latest[part[2:4]] = [part[8:]]
+            boxes.append(latest[part[2:4]])
+    return [b"".join(box) for box in boxes]
+
+
+def _tiff_c2pa(data: bytes) -> Iterator[bytes]:
+    try:
+        with Image.open(io.BytesIO(data),
+                        formats=containers.IMAGE_FORMATS) as img:
+            for page in range(getattr(img, "n_frames", 1)):
+                img.seek(page)
+                store = getattr(img, "tag_v2", {}).get(C2PA_TAG)
+                if isinstance(store, bytes):
+                    yield store
+    except (OSError, ValueError, SyntaxError, EOFError, TypeError,
+            Image.DecompressionBombError):
+        return
+
+
+def _c2pa_stores(data: bytes, fmt: str) -> list[bytes]:
+    found: Iterable[bytes] = ()
+    if fmt == "jpeg":
+        found = _jpeg_c2pa(data)
+    elif fmt == "tiff":
+        found = _tiff_c2pa(data)
+    elif fmt == "png":
+        found = (data[c["offset"] + 8:c["offset"] + 8 + c["length"]]
+                 for c in _png_chunks(data)[0] if c["type"] == "caBX")
+    elif fmt == "webp":
+        found = [containers.webp_c2pa(data)]
+    elif fmt == "gif":
+        found = [containers.gif_c2pa(data)]
+    return [store for store in found if _is_c2pa_store(store)]
+
+
+def _whole_products(finding: str, data: bytes) -> str:
+    match = PRODUCT_HITS_RE.search(finding)
+    if match is None:
+        return finding
+    try:
+        with Image.open(io.BytesIO(data),
+                        formats=containers.IMAGE_FORMATS) as img:
+            img.load()
+            text = "\n".join(v for v in img.info.values()
+                             if isinstance(v, str))
+    except (OSError, ValueError, SyntaxError, EOFError, TypeError,
+            Image.DecompressionBombError):
+        return finding
+    kept = [hit for hit in match[1].split(", ")
+            if re.search(rf"\b(?i:{re.escape(hit.partition('=')[2])})"
+                         r"(?![a-z]{2})", text)]
+    before = finding[:match.start()]
+    return (f"{before}AI generator ({', '.join(kept)})" if kept
+            else before.removesuffix("; "))
+
+
+@contextmanager
+def _plain_path(path: Path) -> Iterator[Path]:
+    if os.name != "nt" or PLAIN_PATH_RE.fullmatch(str(path)):
+        yield path
+        return
+    suffix = path.suffix if path.suffix[1:].isalnum() else ""
+    with tempfile.TemporaryDirectory() as temp:
+        yield Path(shutil.copyfile(path, Path(temp) / f"image{suffix}"))
+
+
+def _evidence(finding: str, manifest: bool) -> tuple[str | None, bool]:
+    if finding.startswith("JPEG APP11 segment"):
+        return (finding, True) if manifest else (None, False)
+    if finding.startswith(BYTE_SCAN):
+        hits = finding.removeprefix(BYTE_SCAN).split(", ")
+        kept = manifest or any(h.startswith("content") for h in hits)
+        return (finding, manifest) if kept else (None, False)
+    match = HITS_RE.fullmatch(finding)
+    if match is None:
+        mentions = bool(C2PA_FINDING_RE.search(finding))
+        return finding, mentions and (
+            manifest or finding.startswith(C2PATOOL_FOUND))
+    names = match[2].split(", ") if match[2] else []
+    if not manifest:
+        names = [n for n in names if n.lower() not in WEAK_HITS]
+    product = match[3] or ""
+    if not names and not product:
+        return None, False
+    if not names:
+        product = product.removeprefix("; ")
+    counts = manifest or bool(product) or any(
+        n.lower() not in C2PA_HITS for n in names)
+    return match[1] + ", ".join(names) + product, counts
+
+
+def _synthid_result(synth: dict[str, Any] | None) -> dict[str, Any]:
+    if not synth or not synth.get("available"):
+        return {"available": False, "error": "the scorer gave no result",
+                **(synth or {})}
+    marked, score = synth.get("is_watermarked"), synth.get("confidence")
+    valid_score = score is None or (type(score) in (int, float)
+                                    and 0 <= score <= 1)
+    if (synth["available"] is not True or not valid_score
+            or not isinstance(marked, bool | None)
+            or (marked is None and score is None)):
+        return {"available": False,
+                "error": "the scorer gave a malformed result"}
+    return synth | {"is_watermarked": (score >= 0.5 if marked is None
+                                       else marked)}
 
 
 def _provenance(path: Path, data: bytes, repo: ModuleType,
                 synthid_dir: str | None,
                 use_tools: bool) -> dict[str, Any]:
-    d = repo.inspect_image(path, synthid_dir=synthid_dir, data=data,
-                           run_synthid=bool(synthid_dir),
-                           include_exiftool=use_tools).to_dict()
+    with _plain_path(path) as plain:
+        d = repo.inspect_image(plain, synthid_dir=synthid_dir, data=data,
+                               run_synthid=bool(synthid_dir),
+                               include_exiftool=use_tools).to_dict()
+    synth = _synthid_result(d["synthid"]) if synthid_dir else None
+    marked = bool(synth and synth.get("is_watermarked"))
+    findings = []
+    has_marks = False
+    stores = _c2pa_stores(data, d["format"])
+    manifest = bool(stores)
+    has_ai = any(AI_EVIDENCE_RE.search(store.decode("latin-1"))
+                 for store in stores)
+    has_c2pa = manifest
+    for found, confidence in zip(d["findings"], d["findings_confidence"],
+                                 strict=False):
+        if found.startswith("SynthID"):
+            if marked or found.startswith(SYNTHID_ERROR):
+                findings.append({"finding": found, "confidence": confidence})
+            continue
+        kept, counts = _evidence(_whole_products(found, data), manifest)
+        if kept is None:
+            continue
+        if not counts and C2PA_FINDING_RE.search(kept):
+            confidence = "informational"
+        findings.append({"finding": kept, "confidence": confidence})
+        has_marks |= counts
+        has_ai |= counts and bool(AI_EVIDENCE_RE.search(kept))
+        has_c2pa |= kept.startswith(C2PATOOL_FOUND)
     prov: dict[str, Any] = {
-        "format": d["format"], "has_c2pa": d["has_c2pa"],
-        "has_ai_metadata": d["has_ai_metadata"],
-        "findings": [{"finding": f, "confidence": c}
-                     for f, c in zip(d["findings"],
-                                     d["findings_confidence"],
-                                     strict=False)],
-        "synthid": d["synthid"], "notes": d["notes"],
+        "format": d["format"], "has_c2pa": has_c2pa,
+        "has_ai_metadata": d["has_ai_metadata"] and has_ai,
+        "has_provenance_marks": d["has_ai_metadata"] and has_marks,
+        "findings": findings, "synthid": synth, "notes": d["notes"],
         "tools": {k: v.get("available") for k, v in d["tools"].items()},
     }
     et = d["tools"].get("exiftool") or {}
     if et.get("interesting_lines"):
         prov["exiftool_lines"] = et["interesting_lines"]
+    ct = d["tools"].get("c2patool") or {}
+    if (ct.get("available") and not ct.get("ok", True)
+            and d["format"] != "bmp"):
+        prov["c2patool_error"] = ct.get("error") or "no usable answer"
+    tools = ("c2patool", "exiftool") if use_tools else ("c2patool",)
+    if blocked := [t for t in tools if _is_blocked(shutil.which(t))]:
+        prov["blocked_tools"] = blocked
     return prov
+
+
+def _later_metadata(img: Image.Image,
+                    frames: int) -> tuple[list[str], list[str]]:
+    flags: list[str] = []
+    hints: list[str] = []
+    for index in range(1, frames):
+        meta: dict[str, Any] = {}
+        found: list[str] = []
+        img.seek(index)
+        _exif_section(img, meta, found)
+        flags += [f"{f} (page {index + 1})" for f in found]
+        hints += [f"{h} (page {index + 1})" for h in ai_hints(meta)]
+    return flags, hints
+
+
+def _later_watermarks(img: Image.Image, frames: int,
+                      pixels: dict[str, Any]) -> list[str]:
+    flags: list[str] = []
+    checked, left = 1, MAX_LATER_PIXELS
+    for index in range(1, frames):
+        try:
+            img.seek(index)
+            left -= max(img.size[0] * img.size[1], MIN_WATERMARK_PIXELS)
+            if left < 0:
+                break
+            result = _invisible_watermark(
+                np.asarray(eight_bit(img).convert("RGB")), flags,
+                LATER_MATCH)
+        except (OSError, ValueError, SyntaxError, EOFError, TypeError,
+                Image.DecompressionBombError):
+            break
+        if isinstance(result, str) and result.startswith("error: "):
+            pixels["invisible_watermark"] = result
+            break
+        checked += 1
+        if flags:
+            break
+    if not flags:
+        pixels["watermark_frames_checked"] = checked
+    return [f"{f} (frame {checked})" for f in flags]
 
 
 def analyse(path: Path, repo: ModuleType | None, synthid_dir: str | None,
@@ -641,18 +1004,46 @@ def analyse(path: Path, repo: ModuleType | None, synthid_dir: str | None,
     rep["pixels"], pixel_flags = pixel_analysis(img)
     flags = meta_flags + struct_flags + pixel_flags
     rep["privacy_flags"] = flags
-    rep["ai_hints"] = ai_hints(rep["metadata"])
+    rep["ai_hints"] = ai_hints(rep["metadata"], img.info)
+    if mark := stealth_mark(img):
+        rep["ai_hints"].append(f"AI prompt hidden in the lowest bits of the "
+                               f"pixels ({mark.decode()})")
+    decoded = isinstance(rep["pixels"]["invisible_watermark"], dict)
+    pages = img.format == "TIFF"
+    if (frames > 1 and HAS_IMWATERMARK and (decoded or pages)
+            and not any("invisible watermark" in f for f in pixel_flags)):
+        flags += _later_watermarks(img, frames, rep["pixels"])
+    if frames > 1 and pages:
+        later_flags, later_hints = _later_metadata(img, frames)
+        flags += later_flags
+        rep["ai_hints"] += later_hints
     prov = rep["provenance"] or {}
+    if prov and rep["ai_hints"]:
+        prov["has_ai_metadata"] = True
     synth = prov.get("synthid") or {}
     ai_pixel = (any("invisible watermark" in x for x in flags)
                 or bool(rep["ai_hints"]))
     rep["verdict"] = {
         "ai_provenance_marks": bool(
-            prov.get("has_c2pa") or prov.get("has_ai_metadata")
+            prov.get("has_c2pa") or prov.get("has_provenance_marks")
             or synth.get("is_watermarked") or ai_pixel),
         "identifying_metadata": bool(flags),
     }
+    rep["unchecked"] = unchecked_layers(rep)
     return rep
+
+
+def provenance_findings(p: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(f["confidence"], f["finding"]) for f in p["findings"]
+            if not f["finding"].startswith(SYNTHID_ERROR)]
+
+
+def verdicts(rep: dict[str, Any]) -> tuple[str, str]:
+    v = rep["verdict"]
+    ai = ("found" if v["ai_provenance_marks"]
+          else "not fully checked" if unchecked_layers(rep)
+          else "none found")
+    return ai, "found" if v["identifying_metadata"] else "none found"
 
 
 def _print_provenance(p: dict[str, Any] | None) -> None:
@@ -662,19 +1053,25 @@ def _print_provenance(p: dict[str, Any] | None) -> None:
         return
     emit(f"  C2PA manifest: {_yes_no(p['has_c2pa'])}   "
          f"AI metadata: {_yes_no(p['has_ai_metadata'])}")
-    for f in p["findings"]:
-        emit(f"  - [{f['confidence']}] {f['finding']}")
+    for confidence, finding in provenance_findings(p):
+        emit(f"  - [{confidence}] {finding}")
     for line in p.get("exiftool_lines", [])[:15]:
         emit(f"    exiftool: {line}")
     s = p.get("synthid")
     if s and s.get("available"):
-        emit(f"  SynthID confidence {s.get('confidence', 0):.3f} "
-             f"(watermarked: {s.get('is_watermarked')})")
+        emit(f"  {_synthid_line(s)}")
     else:
-        emit("  SynthID: not scored (pass --synthid-dir to enable)")
+        emit(f"  SynthID: {SYNTHID_FAILED if s else SYNTHID_OFF}")
     missing = [k for k, ok in p["tools"].items() if not ok]
     if missing:
         emit(f"  (optional tools not installed: {', '.join(missing)})")
+
+
+def _synthid_line(synth: dict[str, Any]) -> str:
+    marked, score = synth["is_watermarked"], synth.get("confidence")
+    if score is None:
+        return f"SynthID watermarked: {marked}"
+    return f"SynthID confidence {score:.3f} (watermarked: {marked})"
 
 
 def _yes_no(value: bool) -> str:
@@ -692,11 +1089,11 @@ def print_report(rep: dict[str, Any]) -> None:
     emit(f"  {im['format']} {im['mode']} "
          f"{im['size'][0]}\u00d7{im['size'][1]}{frames}")
     emit(f"  SHA-256 {rep['file_sha256']}")
-    v = rep["verdict"]
-    ai = "found" if v["ai_provenance_marks"] else "none found"
-    ident = "found" if v["identifying_metadata"] else "none found"
+    ai, ident = verdicts(rep)
     emit(f"\n  AI or provenance marks: {ai}")
     emit(f"  Identifying metadata:   {ident}")
+    for line in unchecked_layers(rep):
+        emit(f"  not checked: {line}")
     _print_provenance(rep["provenance"])
     for h in rep.get("ai_hints", []):
         emit(f"  - [extra] {h}")
@@ -717,11 +1114,81 @@ def print_report(rep: dict[str, Any]) -> None:
     px = rep["pixels"]
     if isinstance(px.get("invisible_watermark"), str):
         emit(f"  invisible-watermark: {px['invisible_watermark']}")
-    if px.get("lsb_note"):
-        emit(f"  LSB (low confidence): {px['lsb_note']}")
     emit(f"\n[5] Identity  dHash {px['perceptual_hash']['dhash']}  "
          f"aHash {px['perceptual_hash']['ahash']}")
     emit("\n  (Use --json for the full EXIF, XMP, IPTC and ICC data.)")
+
+
+def _not_run(rep: dict[str, Any]) -> list[str]:
+    p = rep["provenance"]
+    lines = []
+    if p is not None:
+        if not p.get("synthid"):
+            lines.append(f"SynthID: {SYNTHID_OFF}")
+        lines += [f"{tool}: not installed or turned off"
+                  for tool, ok in p["tools"].items() if not ok]
+    decoder = rep["pixels"].get("invisible_watermark")
+    if isinstance(decoder, str) and not decoder.startswith("error: "):
+        lines.append(f"Stable Diffusion watermark: {decoder}")
+    return lines
+
+
+def _provenance_facts(rep: dict[str, Any]) -> list[str]:
+    p = rep["provenance"] or {"findings": []}
+    lines = ["C2PA manifest"] if p.get("has_c2pa") else []
+    lines += [f"[{confidence}] {finding}"
+              for confidence, finding in provenance_findings(p)
+              if not NOTHING_FOUND.search(finding)]
+    lines += [f"exiftool: {x}" for x in p.get("exiftool_lines", [])[:15]]
+    synth = p.get("synthid")
+    if synth and synth.get("available"):
+        lines.append(_synthid_line(synth))
+    return lines + rep["ai_hints"]
+
+
+def _structure_facts(rep: dict[str, Any]) -> list[str]:
+    s = rep["structure"]
+    lines = []
+    if "quantization" in s:
+        qq = s["quantization"]
+        lines.append(f"JPEG encoder fingerprint {qq['fingerprint']}, "
+                     f"estimated quality {qq['estimated_quality']}")
+    for key in ("segments", "chunks"):
+        if key in s:
+            lines.append(f"{key}: {' '.join(s[key])}")
+    return lines
+
+
+def show_report(screen: terminal.Screen, rep: dict[str, Any]) -> None:
+    if "error" in rep:
+        screen.results([terminal.Row("error", rep["path"], "",
+                                     [rep["error"]])])
+        screen.line()
+        return
+    ai, ident = verdicts(rep)
+    state = ("findings" if "found" in (ai, ident)
+             else "partial" if unchecked_layers(rep) else "none")
+    im = rep["image"]
+    frames = f", {im['frames']} frames" if im["frames"] > 1 else ""
+    screen.results([terminal.Row(
+        state, rep["path"],
+        f"{im['format']} {im['mode']}, {im['size'][0]} \u00d7 "
+        f"{im['size'][1]}{frames}, {rep['bytes']:,} B")])
+    screen.line()
+    hashes = rep["pixels"]["perceptual_hash"]
+    none = ["nothing found"]
+    screen.facts([
+        ("AI or provenance marks", [ai]),
+        ("Identifying metadata", [ident]),
+        ("Provenance", _provenance_facts(rep) or (
+            [ai] if rep["provenance"] is None else none)),
+        ("Metadata and pixels", rep["privacy_flags"] or none),
+        ("Structure", _structure_facts(rep)),
+        ("Identity", [f"SHA-256 {rep['file_sha256']}",
+                      f"dHash {hashes['dhash']}  aHash {hashes['ahash']}"]),
+        ("Not checked", unchecked_layers(rep)),
+        ("Not run", _not_run(rep))])
+    screen.line()
 
 
 def unchecked_layers(rep: dict[str, Any]) -> list[str]:
@@ -729,71 +1196,104 @@ def unchecked_layers(rep: dict[str, Any]) -> list[str]:
     if rep["provenance"] is None:
         unchecked.append("C2PA and AI provenance (watermarks-remover could "
                          "not be loaded)")
+    elif "c2patool_error" in rep["provenance"]:
+        unchecked.append(f"C2PA check with c2patool "
+                         f"({rep['provenance']['c2patool_error']})")
+    unchecked += [f"{tool} {BATCH_SKIPPED}" for tool in
+                  (rep["provenance"] or {}).get("blocked_tools", [])]
+    synth = (rep["provenance"] or {}).get("synthid")
+    if synth and not synth["available"]:
+        unchecked.append(f"SynthID {SYNTHID_FAILED}")
     decoder = rep["pixels"].get("invisible_watermark")
     if isinstance(decoder, str) and decoder.startswith("error: "):
         unchecked.append(f"Stable Diffusion watermark check failed "
                          f"({decoder.removeprefix('error: ')})")
+    frames = rep["image"]["frames"]
+    checked = rep["pixels"].get("watermark_frames_checked", frames)
+    if checked < frames and not (isinstance(decoder, str)
+                                 and decoder.startswith("error: ")):
+        unchecked.append(f"Stable Diffusion watermark check covered "
+                         f"{checked:,} of {frames:,} frames")
     return unchecked
 
 
-def main() -> int:
-    use_utf8_stdout()
-    ap = argparse.ArgumentParser(
+def options() -> argparse.Namespace:
+    ap = terminal.Parser(
         prog="tracewipe-detect",
         description="Detect metadata, provenance marks and fingerprints "
                     "in images.",
-        epilog="Exit status: 0 means no AI or provenance marks were found, "
+        epilog="Exit code: 0 means no AI or provenance marks were found, "
                "1 means marks were found, 2 means an input could not be "
-               "inspected. Status 0 does not mean the image has no personal "
-               "metadata. Check the report or the JSON 'verdict' field.")
-    ap.add_argument("paths", nargs="+", type=Path,
+               "fully inspected. Code 0 does not mean the image has no "
+               "personal metadata. Check the report or the JSON 'verdict' "
+               "field.")
+    ap.add_argument("paths", nargs="+", type=Path, metavar="IMAGE",
                     help="image files to inspect")
     ap.add_argument("--json", action="store_true",
                     help="print the full report as JSON")
-    ap.add_argument("--repo",
-                    help="use a watermarks-remover installation instead of "
-                         "the bundled copy")
-    ap.add_argument("--synthid-dir",
+    ap.add_argument("--synthid-dir", metavar="PATH",
                     help="reverse-SynthID installation for pixel SynthID "
-                         "scoring")
+                         "scoring, also needs --repo")
     ap.add_argument("--no-tools", action="store_true",
                     help="do not run ExifTool")
-    ap.add_argument("--version", action="version",
-                    version=f"%(prog)s {__version__}")
-    args = ap.parse_args()
+    ap.add_common()
+    return ap.parse_args()
+
+
+def inspect_one(path: Path, args: argparse.Namespace,
+                process_worker: Worker) -> dict[str, Any]:
+    if not path.is_file():
+        return {"path": str(path), "bytes": 0, "error": "not a file"}
+    try:
+        with tempfile.TemporaryDirectory() as temp:
+            return process_worker.ask(
+                "detect", Path(temp), path=str(path),
+                synthid_dir=args.synthid_dir, tools=not args.no_tools)
+    except Exception as e:
+        return {"path": str(path), "bytes": 0, "error": str(e)}
+
+
+def inspect_all(args: argparse.Namespace, process_worker: Worker,
+                screen: terminal.Screen | None) -> list[dict[str, Any]]:
+    if screen is None:
+        return [inspect_one(p, args, process_worker) for p in args.paths]
+    reports = []
+    with screen.progress("Inspecting", len(args.paths)) as step:
+        for path in args.paths:
+            step(path.name)
+            reports.append(inspect_one(path, args, process_worker))
+    return reports
+
+
+@terminal.interruptible
+def main() -> int:
+    use_utf8_stdout()
+    args = options()
     repo, info = load_repo(args.repo)
     if repo is None:
-        emit(f"warning: {info}", file=sys.stderr)
-        emit("(continuing without the provenance layer)", file=sys.stderr)
-    reports: list[dict[str, Any]] = []
-    marked = False
-    failed = False
+        terminal.warn(f"{info}. Continuing without the C2PA and AI "
+                      f"provenance checks.")
+    screen = None if args.json else terminal.open_screen()
+    if screen:
+        screen.title("detect")
     process_worker = Worker(args.repo)
-    for path in args.paths:
-        if not path.is_file():
-            emit(f"not a file: {path}", file=sys.stderr)
-            failed = True
-            continue
-        try:
-            with tempfile.TemporaryDirectory() as temp:
-                rep = process_worker.ask(
-                    "detect", Path(temp), path=str(path),
-                    synthid_dir=args.synthid_dir, tools=not args.no_tools)
-        except Exception as e:
-            rep = {"path": str(path), "bytes": 0, "error": str(e)}
-        reports.append(rep)
-        failed |= "error" in rep
-        marked |= bool(rep.get("verdict", {}).get("ai_provenance_marks"))
-    process_worker.close()
-    if args.json and reports:
+    try:
+        reports = inspect_all(args, process_worker, screen)
+    finally:
+        process_worker.close()
+    if args.json:
         payload = reports if len(reports) > 1 else reports[0]
         print(json.dumps(payload, indent=2, default=str))
-    else:
-        for r in reports:
-            print_report(r)
-    if failed:
+    for rep in [] if args.json else reports:
+        if rep.get("error") == "not a file":
+            terminal.fail(f"not a file: {rep['path']}")
+        elif screen:
+            show_report(screen, rep)
+        else:
+            print_report(rep)
+    if any("error" in r or unchecked_layers(r) for r in reports):
         return 2
-    return 1 if marked else 0
+    return int(any(r["verdict"]["ai_provenance_marks"] for r in reports))
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ from types import ModuleType
 import pytest
 from PIL import Image
 from tracewipe import detect, svg
+from samples import webp_with_frame_data
 
 LOCAL = "file:///C:/Users/janedoe/a.png"
 
@@ -102,3 +103,53 @@ def test_style_comment_search_does_not_hang(css: str) -> None:
     code = (f"from tracewipe import svg; "
             f"svg._style_comments({css!r} * 200_000)")
     subprocess.run([sys.executable, "-c", code], timeout=20, check=True)
+
+
+def test_data_inside_an_embedded_webp_frame_is_removed(
+        repo: ModuleType | None) -> None:
+    chunk = b"SECR" + (12).to_bytes(4, "little") + b"janedoe12345"
+    uri = "data:image/webp;base64," + base64.b64encode(
+        webp_with_frame_data(chunk)).decode()
+    data = document(f'<image href="{uri}"/>')
+    assert svg.inspect(repo, data).findings
+    cleaned = svg.clean(repo, data)[0]
+    image = base64.b64decode(cleaned.split(b";base64,")[1].split(b'"')[0])
+    assert b"janedoe" not in image
+    with Image.open(io.BytesIO(image)) as im:
+        assert im.n_frames == 2
+    after = svg.inspect(repo, cleaned)
+    assert after.findings == after.unchecked == []
+
+
+def test_embedded_image_with_a_broken_structure_is_not_called_clean(
+        repo: ModuleType | None) -> None:
+    uri = "data:image/webp;base64," + base64.b64encode(
+        webp_with_frame_data(b"janedoe1")).decode()
+    cleaned = svg.clean(repo, document(f'<image href="{uri}"/>'))[0]
+    assert svg.inspect(repo, cleaned).unchecked == [
+        "Embedded image (structure not recognized)"]
+
+
+def test_embedded_font_is_not_taken_for_an_image(
+        repo: ModuleType | None) -> None:
+    uri = "data:font/woff2;base64," + base64.b64encode(
+        b"wOF2" + bytes(40)).decode()
+    data = document(f"<style>@font-face{{src:url({uri})}}</style>")
+    assert svg.inspect(repo, data).unchecked == []
+
+
+def test_embedded_image_of_another_type_is_not_checked(
+        repo: ModuleType | None) -> None:
+    uri = "data:image/avif;base64," + base64.b64encode(
+        bytes(4) + b"ftypavif" + b"janedoe").decode()
+    result = svg.inspect(repo, document(f'<image href="{uri}"/>'))
+    assert result.unchecked == ["Embedded image (structure not recognized)"]
+
+
+def test_embedded_drawing_source_is_reported() -> None:
+    data = (b'<svg xmlns="http://www.w3.org/2000/svg" '
+            b'content="&lt;mxfile agent=&quot;Jane&quot;/&gt;"/>')
+    repo = detect.load_repo(None)[0]
+    cleaned = svg.clean(repo, data)[0]
+    assert any(f.startswith("Embedded source of the drawing")
+               for f in svg.inspect(repo, cleaned).findings)

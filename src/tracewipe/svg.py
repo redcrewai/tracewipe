@@ -30,6 +30,7 @@ CONTENT_NS = {None, SVG_NS, "http://www.w3.org/1999/xlink",
               "http://www.w3.org/1998/Math/MathML"}
 DATA_URI = r"data:[^,'\"()<>]{0,200};base64,"
 DATA_URI_RE = re.compile(DATA_URI.encode() + rb"([A-Za-z0-9+/=%\s]+)", re.I)
+IMAGE_URI_RE = re.compile(rb"data:image/(?!svg)", re.I)
 DATA_TEXT_RE = re.compile(DATA_URI + r"[A-Za-z0-9+/=%\s]+", re.I)
 CSS_TOKEN_RE = re.compile(
     r"\"(?:\\.|[^\"\\])*+\\?(?:\"|\Z)"
@@ -191,14 +192,17 @@ def _decode(encoded: bytes) -> bytes | None:
         return None
 
 
-def _embedded_residuals(text: bytes) -> list[str]:
-    found = []
+def _check_embedded(text: bytes, result: documents.Inspection) -> None:
     for match in DATA_URI_RE.finditer(text):
         image = _decode(match[1])
         left = containers.residuals(image) if image else None
         if left:
-            found.append(f"Embedded image: {', '.join(left)[:200]}")
-    return found
+            result.findings.append(f"Embedded image: "
+                                   f"{', '.join(left)[:200]}")
+        elif left is None and (IMAGE_URI_RE.match(match[0]) or (
+                image and image.startswith(containers.SIGNATURES))):
+            result.unchecked.append("Embedded image (structure not "
+                                    "recognized)")
 
 
 def _clean_embedded(text: bytes, notes: list[str]) -> bytes:
@@ -244,7 +248,11 @@ def inspect(repo: ModuleType | None, data: bytes) -> documents.Inspection:
         target.append(line)
     if b"data:image/svg" in text.lower():
         result.unchecked.append("SVG image embedded in the drawing")
-    result.findings += _embedded_residuals(text)
+    _check_embedded(text, result)
+    if source := tree.getroot().get("content"):
+        result.findings.append(
+            f"Embedded source of the drawing ({len(source):,} characters, "
+            f"retained; can hold other pages and hidden parts)")
     metadata = _metadata(tree)
     for el in metadata:
         result.findings.append(f"Metadata element: {_label(el, el.tag)}")

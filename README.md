@@ -13,7 +13,7 @@
 
 TraceWipe finds and removes information that can identify a file or reveal where it came from, such as metadata, C2PA and AI provenance records, hidden characters and encoder fingerprints. It works on images, SVG drawings, PDF documents, Microsoft Office files and plain text.
 
-The original file is never changed. TraceWipe writes a cleaned copy and then inspects that copy again, using checks that do not depend on the cleaning step. The result lists what was removed, what can still be detected and anything it could not inspect.
+The original file is never changed. TraceWipe writes a cleaned copy and then opens and inspects that copy again from scratch. For documents, the inspection looks for the same kinds of data that cleaning removes, so both can miss a kind that TraceWipe does not know. The result lists what was removed, what can still be detected and anything it could not inspect.
 
 Everything runs on your computer. TraceWipe sends nothing over the network by default.
 
@@ -90,7 +90,7 @@ Every cleaned file gets one of four results.
 
 | Result | What it means |
 | --- | --- |
-| ✅ Clean | Nothing detectable remains, and every part of the file was inspected. |
+| ✅ Clean | Nothing detectable was found in the copy, and every installed check ran. Optional checks that are not installed and the parts listed as "Not checked" in [Supported files](https://docs.redcrew.ai/tracewipe/supported-files/) are not covered. |
 | ❔ Partly checked | Nothing detectable remains in the parts that were inspected, but some content could not be inspected. |
 | ⚠ Residual data | Some items can still be detected in the cleaned file. |
 | ❌ Failed | The file could not be processed. The reason is shown. |

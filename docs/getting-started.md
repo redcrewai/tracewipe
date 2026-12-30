@@ -35,7 +35,7 @@ TraceWipe works without any of these. Each one adds a check.
 
 | Component | What it adds | How to install it |
 | --- | --- | --- |
-| Stable Diffusion decoder | Recognizes the invisible watermark that Stable Diffusion and SDXL add to images | See [below](#stable-diffusion-decoder) |
+| Stable Diffusion decoder | Recognizes the invisible watermark that Stable Diffusion, SDXL and FLUX software can add to images | See [below](#stable-diffusion-decoder) |
 | ExifTool | More metadata checks and a final metadata removal pass | See [below](#exiftool) |
 | c2patool | More C2PA manifest checks | Install `c2patool` and make it available on `PATH` |
 | reverse-SynthID | SynthID scoring in `tracewipe-detect` | See [SynthID scoring](how-it-works.md#synthid-scoring) |
@@ -51,7 +51,7 @@ Install the `sd` extra, then the `invisible-watermark` package on its own:
 
 `--no-deps` skips PyTorch and OpenCV, which the decoder does not need. Images smaller than 256 × 256 pixels are below the decoder's minimum and are not checked for this watermark.
 
-A decoded mark is reliable, because random image content does not decode to the Stable Diffusion message. The reverse is not true. The decoder often cannot recover the mark from smooth, photo-like images, even right after it was added, so finding nothing does not show that an image is unmarked.
+A decoded mark is reliable, because random image content is very unlikely to match the whole message. A mark reported as likely matched at least 85% of the bits, or 75% for the longer mark of the original Stable Diffusion. The reverse is not true. The decoder often cannot recover the mark from smooth, photo-like images, even right after it was added, so finding nothing does not show that an image is unmarked.
 
 ### ExifTool
 
@@ -90,22 +90,20 @@ tracewipe-clean photo.jpg
 This writes `photo.clean.jpg` next to the original and lists what was removed. For an AI-generated image with a C2PA manifest, the output looks like this:
 
 ```text
-Input:  photo.jpg  (1,654 B)
-Output: photo.clean.jpg  (667 B, JPEG)
+TraceWipe 1.2.0  clean
 
-Removed (5):
-  ✓ C2PA manifest
-  ✓ [confirmed] JPEG APP11 segment (JUMBF/C2PA common)
-  ✓ [confirmed] JPEG APP11: c2pa, C2PA, digitalSourceType, trainedAlgorithmicMedia, algorithmicMedia, c2pa, C2PA, jumb
-  ✓ JPEG APP11 segment 'JP' (369 B)
-  ✓ Container: JPEG APP11 segment 'JP' (371 B)
+  ✓ Clean   photo.jpg   1,654 B to 667 B
+  Saved to photo.clean.jpg
 
-Still present:
-  nothing detectable
+  Removed         C2PA manifest
+                  [confirmed] JPEG APP11 segment (JUMBF/C2PA common)
+                  [confirmed] JPEG APP11: c2pa, C2PA, digitalSourceType, trainedAlgorithmicMedia,
+                  algorithmicMedia, c2pa, C2PA, jumb
+                  Container: JPEG APP11 segment 'JP' (371 B)
+  Still present   nothing detectable
 
-Not run: the Stable Diffusion watermark check. Its optional decoder is not installed.
-
-Not checked or not removable here: invisible pixel watermarks, such as SynthID, and the perceptual hash.
+  Not run: the Stable Diffusion watermark check. Its optional decoder is not installed.
+  Not checked or not removable here: invisible pixel watermarks, such as SynthID, and the perceptual hash.
 ```
 
 The original file is never changed.
@@ -116,6 +114,6 @@ To check every supported file in a folder and its subfolders, use `tracewipe-sca
 
 If the result says something is still present, read the list under **Still present**. [Supported files](supported-files.md) says which items TraceWipe keeps on purpose, such as document text or attachments.
 
-If the result is **Partly checked**, part of the file could not be inspected, for example an embedded image in a format TraceWipe does not read. Check that part yourself before you share the file.
+If the result is **Partly checked**, part of the file could not be inspected, for example an embedded image in a format TraceWipe does not read. Check that part yourself before you share the file. If the result says that only the first page or frame is in the copy, keep the original.
 
 Before you rely on a clean result, read [Limitations](limitations.md). TraceWipe removes the data stored around the content. It does not remove watermarks hidden in an image's pixels.

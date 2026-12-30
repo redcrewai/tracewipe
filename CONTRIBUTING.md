@@ -49,6 +49,7 @@ To run one test file, pass its path:
 | `src/tracewipe/detect.py` | Image inspection and the `tracewipe-detect` command |
 | `src/tracewipe/clean_image.py` | Image cleaning and the `tracewipe-clean` command |
 | `src/tracewipe/scan.py` | The `tracewipe-scan` command |
+| `src/tracewipe/terminal.py` | The terminal output and options shared by all commands |
 | `src/tracewipe/documents.py` | PDF, Office and text inspection and cleaning |
 | `src/tracewipe/svg.py` | SVG detection, inspection and cleaning |
 | `src/tracewipe/containers.py` | Structure parsers for JPEG, PNG, GIF, WebP, TIFF and BMP |

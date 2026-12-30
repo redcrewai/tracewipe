@@ -46,6 +46,7 @@ dependencies only, and these packages install others with their own licenses.
 | [NumPy](https://pypi.org/project/numpy/) | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 |
 | [Pillow](https://pypi.org/project/pillow/) | MIT-CMU |
 | [pypdf](https://pypi.org/project/pypdf/) | BSD-3-Clause |
+| [Rich](https://pypi.org/project/rich/) | MIT |
 
 The optional Stable Diffusion decoder installs these packages as well.
 

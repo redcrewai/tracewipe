@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageCms, PngImagePlugin
 from tracewipe import clean_image, containers
-from samples import jpeg_with_exif
+from samples import jpeg_with_exif, webp_with_frame_data
 
 PAYLOAD = b"PRIVATE_TRAILING_PAYLOAD\xff\xd9tail"
 TRACKER = b"PRIVATE_TRACKING_ID"
@@ -453,3 +453,31 @@ def test_unusual_jpeg_segments_are_reported_and_removed(marker: int) -> None:
     assert containers.jpeg_residuals(data) == [
         f"JPEG segment 0x{marker:02X} (18 B)"]
     assert containers.strip_jpeg(data) == plain
+
+
+def test_webp_chunk_inside_a_frame_is_found() -> None:
+    assert containers.residuals(webp_with_frame_data(b"")) == []
+    chunk = b"SECR" + (12).to_bytes(4, "little") + b"JaneDoe12345"
+    assert containers.residuals(webp_with_frame_data(chunk)) == [
+        "WebP chunk 'SECR' (12 B)"]
+
+
+@pytest.mark.parametrize("extra", [
+    b"JaneDoe1", b"SECR" + (99).to_bytes(4, "little") + b"JaneDoe1"],
+    ids=["loose bytes", "chunk too long"])
+def test_webp_frame_that_does_not_add_up_is_not_verified(
+        extra: bytes) -> None:
+    assert containers.residuals(webp_with_frame_data(extra)) is None
+
+
+@pytest.mark.parametrize("name", [b"VP8X", b"ANIM"])
+def test_webp_header_chunk_with_extra_data_is_found(name: bytes) -> None:
+    data = webp_with_frame_data(b"")
+    start = data.index(name)
+    size = int.from_bytes(data[start + 4:start + 8], "little")
+    end = start + 8 + size
+    data = (data[:start + 4] + (size + 8).to_bytes(4, "little")
+            + data[start + 8:end] + b"JaneDoe1" + data[end:])
+    data = data[:4] + (len(data) - 8).to_bytes(4, "little") + data[8:]
+    assert containers.residuals(data) == [
+        f"WebP chunk '{name.decode()}' with extra data (8 B)"]

@@ -12,6 +12,7 @@ from urllib.parse import unquote
 import gradio as gr
 import gradio.utils as gr_utils
 import pytest
+from PIL import Image
 from tracewipe import pipeline, webui
 from samples import ai_sample, jpeg_with_exif
 
@@ -60,20 +61,23 @@ def test_run_files_batch_with_failure(engine: pipeline.Engine,
     assert history[0]["title"].startswith("\u2705")
     assert out[1]["choices"] == [(e["title"], i)
                                  for i, e in enumerate(history)]
-    assert out[1]["value"] == 0
+    assert out[1]["value"] == 1
     assert out[1]["label"] == "Queue (2)"
-    v = view(out)
+    assert "2 files: 1 clean, 1 failed" in out[2]["value"]
+    assert "Failed: could not clean blob.bin" in out[2]["value"]
+    v = view([*out[:2], *webui.pick(history, 0)])
     assert v["slider"]["visible"] is True
     assert all(Path(p).is_file() for p in v["slider"]["value"])
     assert v["text_row"]["visible"] is False
     assert 'tw-verdict tw-clean' in v["summary"]["value"]
-    assert "No metadata or provenance marks remain" in v["summary"]["value"]
+    assert "Clean: no metadata or provenance records found" in (
+        v["summary"]["value"])
     removed = v["findings"]["value"].split("Removed", 1)[1]
     assert "<li>C2PA manifest</li>" in removed
     assert v["details"]["visible"] is True
     failed = webui.pick(history, 1)
     assert "tw-error" in failed[0]["value"]
-    assert "Could not clean blob.bin" in failed[0]["value"]
+    assert "Failed: could not clean blob.bin" in failed[0]["value"]
     assert failed[1]["visible"] is False
     assert failed[7]["visible"] is False
 
@@ -110,9 +114,23 @@ def test_run_text_highlights(engine: pipeline.Engine) -> None:
     assert ("\u27e8ZWSP\u27e9", "removed") in v["before_text"]["value"]
 
 
-def test_run_text_rejects_blank(engine: pipeline.Engine) -> None:
-    with pytest.raises(gr.Error):
-        webui.run_text(engine, "  ", [])
+def test_text_errors_replace_the_old_result(
+        engine: pipeline.Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    history = webui.run_text(engine, "a\u200b", [])[0]
+    with pytest.warns(UserWarning):
+        out = webui.run_text(engine, "  ", history)
+    assert "tw-error" in out[2]["value"]
+    assert "Paste or type some text first" in out[2]["value"]
+    assert len(out[0]) == 2
+
+    def crash(*_: Any) -> None:
+        raise RuntimeError("private")
+
+    monkeypatch.setattr(pipeline, "clean_text", crash)
+    with pytest.warns(UserWarning):
+        out = webui.run_text(engine, "a", history)
+    assert "tw-error" in out[2]["value"]
+    assert "private" not in out[2]["value"]
 
 
 def test_history_is_capped(engine: pipeline.Engine,
@@ -125,6 +143,41 @@ def test_history_is_capped(engine: pipeline.Engine,
     assert history[-1]["result"].cleaned_text == "c"
 
 
+def test_large_batch_keeps_every_result(
+        engine: pipeline.Engine, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(webui, "MAX_HISTORY", 2)
+    paths = [tmp_path / f"{n}.txt" for n in range(4)]
+    for path in paths:
+        path.write_text("a", encoding="utf-8")
+    paths[0].write_bytes(b"\x00\x01" * 20)
+    paths[0] = paths[0].rename(tmp_path / "bad.bin")
+    old = webui.run_text(engine, "a", [])[0]
+    with pytest.warns(UserWarning):
+        out = webui.run_files(engine, [str(p) for p in paths], None, "same",
+                              95, old, gr.Progress())
+    assert [e["name"] for e in out[0]] == [p.name for p in paths]
+    assert "4 files: 3 clean, 1 failed" in out[2]["value"]
+    assert "could not clean bad.bin" in out[2]["value"]
+
+
+def test_no_files_can_be_added_while_cleaning(
+        engine: pipeline.Engine) -> None:
+    demo = webui.build_app(engine)
+    steps = {f.name: f for f in demo.fns.values()}
+    lock, job, unlock = (steps[n] for n in ("lock_files", "on_files",
+                                            "unlock_files"))
+    assert lock.targets == [(job.inputs[0]._id, "upload")]
+    assert lock.queue is False
+    assert job.trigger_after == lock._id
+    assert unlock.trigger_after == job._id
+    assert not unlock.trigger_only_on_success
+    assert lock.outputs == unlock.outputs == job.inputs[:1]
+    assert lock.fn()["interactive"] is False
+    assert unlock.fn()["interactive"] is True
+    assert unlock.fn()["value"] is None
+
+
 def result(**changes: Any) -> pipeline.Result:
     base = {"name": "a.jpg", "kind": "image", "label": "JPEG image",
             "input_bytes": 100, "output_bytes": 80, "changed": True,
@@ -135,9 +188,10 @@ def result(**changes: Any) -> pipeline.Result:
 
 
 @pytest.mark.parametrize("changes, title", [
-    ({}, "\u2705 a.jpg"),
-    ({"after": ["GPS"]}, "\u26a0 a.jpg (1 left)"),
-    ({"unchecked": ["x.emf"]}, "\u2754 a.jpg (1 not checked)"),
+    ({}, "\u2705 Clean: a.jpg"),
+    ({"after": ["GPS"]}, "\u26a0 Residual data: a.jpg (1 left)"),
+    ({"unchecked": ["x.emf"]},
+     "\u2754 Partly checked: a.jpg (1 not checked)"),
 ])
 def test_queue_marks_only_clean_files_as_clean(changes: dict[str, Any],
                                                title: str) -> None:
@@ -146,10 +200,12 @@ def test_queue_marks_only_clean_files_as_clean(changes: dict[str, Any],
 
 
 @pytest.mark.parametrize("changes, tone, head", [
-    ({}, "clean", "No metadata or provenance marks remain"),
-    ({"kind": "pdf"}, "clean", "Nothing detectable remains"),
-    ({"after": ["GPS"]}, "residual", "1 item(s) still detectable"),
-    ({"unchecked": ["x.emf"]}, "partial", "Partly checked"),
+    ({}, "clean", "Clean: no metadata or provenance records found"),
+    ({"kind": "pdf"}, "clean", "Clean: nothing detectable remains"),
+    ({"after": ["GPS"]}, "residual",
+     "Residual data: 1 item(s) still detectable"),
+    ({"unchecked": ["x.emf"]}, "partial", "Partly checked: 1 item(s)"),
+    ({"before": []}, "clean", "found nothing to remove in the original"),
 ])
 def test_verdict_banner_tone_and_wording(changes: dict[str, Any],
                                          tone: str, head: str) -> None:
@@ -205,9 +261,9 @@ def test_missing_optional_extras_are_marked_optional(
     chips = re.findall(r'<span class="tw-chip (\w+)" title="([^"]+)">'
                        r"([^<]+)</span>", page)
     hint = "optional, not installed: see Getting started"
-    assert chips == [("on", "installed", "watermarks-remover"),
-                     ("opt", hint, "SD watermark decoder"),
-                     ("opt", hint, "exiftool")]
+    assert chips == [("on", "installed", "watermarks-remover: ready"),
+                     ("opt", hint, "SD watermark decoder: not installed"),
+                     ("opt", hint, "exiftool: not installed")]
     assert ".tw-chip.opt::before { background: #8a8079; }" in webui.CSS
 
 
@@ -216,7 +272,7 @@ def test_missing_watermarks_remover_is_a_warning(
     engine.repo = None
     page = webui.header_html(engine)
     assert ('<span class="tw-chip off" title="not loaded: provenance '
-            'checks are off">watermarks-remover</span>') in page
+            'checks are off">watermarks-remover: not loaded</span>') in page
 
 
 def test_header_names_redcrew(engine: pipeline.Engine) -> None:
@@ -305,6 +361,31 @@ def test_main_sets_favicon(monkeypatch: pytest.MonkeyPatch,
 def test_main_hides_the_gradio_footer(monkeypatch: pytest.MonkeyPatch,
                                       tmp_path: Path) -> None:
     assert launch_kwargs(monkeypatch, tmp_path)["footer_links"] == []
+
+
+def test_browser_keeps_no_run_history(monkeypatch: pytest.MonkeyPatch,
+                                      tmp_path: Path) -> None:
+    monkeypatch.setenv("GRADIO_RUN_HISTORY", "True")
+    assert launch_kwargs(monkeypatch, tmp_path)["run_history"] is False
+
+
+def test_page_forgets_runs_saved_by_earlier_versions(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    script = launch_kwargs(monkeypatch, tmp_path)["js"]
+    assert webui.DARK_FIRST in script
+    assert "key.startsWith('gradio:run-history:')" in script
+    assert "localStorage.removeItem(key)" in script
+
+
+def test_saved_runs_are_recognized_as_tracewipe(
+        engine: pipeline.Engine) -> None:
+    names = api_names(webui.build_app(engine, allow_folder=True))
+    recorded = {n for n in names
+                if re.search(webui.OWN_RUNS, f'{{"api_name":"/{n}"}}')}
+    assert recorded == {"on_files", "on_pasted", "on_text", "set_folder",
+                        "browse_folder"}
+    assert re.search(webui.OWN_RUNS, webui.banner("clean", "a", "b"))
+    assert not re.search(webui.OWN_RUNS, '{"api_name":"/predict"}')
 
 
 def test_unexpected_error_details_stay_out_of_the_browser(
@@ -570,6 +651,48 @@ def test_requests_from_other_websites_are_refused(
     assert not folder.exists()
 
 
+def test_run_history_page_is_off(local_port: int) -> None:
+    assert request(local_port, "GET", "/gradio_api/runs").status == 404
+
+
+OUTSIDE = {"Sec_Fetch_Site": "cross-site", "Sec_Fetch_Mode": "no-cors",
+           "Sec_Fetch_Dest": "image"}
+OPENED = {"Sec_Fetch_Site": "cross-site", "Sec_Fetch_Mode": "navigate",
+          "Sec_Fetch_Dest": "document"}
+
+
+@pytest.mark.parametrize("path, headers, status", [
+    ("/config", OUTSIDE, 403), ("/", OUTSIDE, 403),
+    ("/config", OUTSIDE | {"Sec_Fetch_Site": "same-site"}, 403),
+    ("/config", OPENED, 403), ("/", OPENED, 200),
+    ("/?__theme=light", OPENED, 200),
+    ("/", OPENED | {"Sec_Fetch_Dest": "iframe"}, 403),
+    ("/config", OUTSIDE | {"Sec_Fetch_Site": "same-origin"}, 200),
+    ("/", OPENED | {"Sec_Fetch_Site": "none"}, 200)])
+def test_other_websites_can_only_open_the_page(
+        local_port: int, path: str, headers: dict[str, str],
+        status: int) -> None:
+    assert request(local_port, "GET", path, **headers).status == status
+
+
+@pytest.mark.parametrize("path, passed", [
+    ("/gradio_api/file=http://example.com/a", False),
+    ("/gradio_api/file=HTTPS://example.com/a", False),
+    ("/gradio_api/file=C:/work/http.png", True)])
+def test_server_never_fetches_web_addresses(path: str, passed: bool) -> None:
+    reached = []
+
+    async def app(*args: Any) -> None:
+        reached.append(args)
+
+    async def send(message: dict[str, Any]) -> None:
+        pass
+
+    scope = {"type": "http", "path": path, "headers": []}
+    asyncio.run(webui.SameOrigin(app)(scope, None, send))
+    assert bool(reached) is passed
+
+
 def test_interface_cannot_be_framed(local_port: int) -> None:
     response = request(local_port, "GET", "/")
     assert response.status == 200
@@ -730,3 +853,216 @@ def test_network_interface_answers_only_after_login(
     cookie = "; ".join(value.split(";")[0] for value in
                        signed_in.headers.get_all("Set-Cookie"))
     assert request(local_port, "GET", "/config", Cookie=cookie).status == 200
+
+
+@pytest.mark.parametrize("headers, status", [
+    ([(b"content-length", b"100")], 200), ([], 200),
+    ([(b"content-length", b"101")], 413),
+    ([(b"content-length", b"x")], 411),
+    ([(b"transfer-encoding", b"chunked")], 411),
+    ([(b"content-length", b"5"), (b"transfer-encoding", b"chunked")], 411)])
+@pytest.mark.parametrize("path", ["/gradio_api/queue/join",
+                                  "/gradio_api/upload"])
+def test_requests_have_a_size_limit(
+        engine: pipeline.Engine, monkeypatch: pytest.MonkeyPatch,
+        headers: list[tuple[bytes, bytes]], status: int, path: str) -> None:
+    if path.endswith("upload") and status != 411:
+        status = 411 if not headers else 200
+    monkeypatch.setattr(webui, "MAX_REQUEST", 100)
+    seen: list[int] = []
+
+    async def send(message: Any) -> None:
+        if message["type"] == "http.response.start":
+            seen.append(message["status"])
+
+    async def accept(*_: Any) -> None:
+        seen.append(200)
+
+    scope = {"type": "http", "method": "POST", "path": path,
+             "headers": headers}
+    asyncio.run(webui.UploadLimit(accept, engine)(scope, None, send))
+    assert seen == [status]
+
+
+def test_longest_allowed_text_fits_in_a_request() -> None:
+    text = json.dumps("\U0001f600" * 1000)
+    assert len(text) * pipeline.MAX_TEXT / 1000 < webui.MAX_REQUEST
+
+
+def test_too_large_request_is_refused_by_the_server(
+        local_port: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(webui, "MAX_REQUEST", 100)
+    assert request(local_port, "POST", "/gradio_api/queue/join", "x" * 101,
+                   Content_Type="application/json").status == 413
+
+
+def test_notes_say_that_credit_is_removed() -> None:
+    assert ("Cleaning also removes author, copyright, C2PA and AI "
+            "provenance information") in webui.NOTES
+
+
+def test_choices_can_be_reached_with_the_keyboard() -> None:
+    assert "input[type=radio] { display: none" not in webui.CSS
+    for name in ("tw-seg", "tw-history"):
+        assert f".{name} label:has(input:focus-visible)" in webui.CSS
+
+
+def test_results_are_announced(monkeypatch: pytest.MonkeyPatch,
+                               tmp_path: Path) -> None:
+    script = launch_kwargs(monkeypatch, tmp_path)["js"]
+    assert webui.ANNOUNCE in script
+    assert "setAttribute('role', 'status')" in webui.ANNOUNCE
+    assert ".tw-verdict h2" in webui.ANNOUNCE
+
+
+def test_no_text_is_smaller_than_14_pixels() -> None:
+    sizes = [float(n) * (1 if unit == "px" else 16) for n, unit in
+             re.findall(r"font-size: ([\d.]+)(px|r?em)", webui.CSS)]
+    assert sizes and min(sizes) >= 14
+    size = webui.TEXT_SIZE
+    assert min(int(getattr(size, step).removesuffix("px")) for step in (
+        "xxs", "xs", "sm", "md", "lg", "xl", "xxl")) >= 14
+    assert size.md == "16px"
+
+
+def test_theme_button_has_a_name(engine: pipeline.Engine) -> None:
+    buttons = [b.value for b in webui.build_app(engine).blocks.values()
+               if isinstance(b, gr.Button)]
+    assert "Light or dark" in buttons
+
+
+def test_text_colors_have_enough_contrast(engine: pipeline.Engine) -> None:
+    assert webui.THEME.link_text_color == "*primary_800"
+    assert webui.THEME.link_text_color_hover == "*primary_900"
+    assert ".tw-card button[role=tab].selected" in webui.CSS
+    assert ".dark .tw-rc-red { color: #d9605f; }" in webui.CSS
+    assert ".dark .tw-marks .legend-item" in webui.CSS
+    marks = [b for b in webui.build_app(engine).blocks.values()
+             if isinstance(b, gr.HighlightedText)]
+    assert all("tw-marks" in b.elem_classes for b in marks) and marks
+
+
+def test_header_fits_narrow_windows() -> None:
+    chip = webui.CSS.split(".tw-chip {")[1].split("}")[0]
+    assert "min-height: 30px" in chip and " height: 30px" not in chip
+    assert "position: absolute; top: 0; right: 0" in webui.CSS.split(
+        ".tw-mode {")[1].split("}")[0]
+    assert ".tw-side { flex-grow: 1" in webui.CSS
+
+
+def test_start_page_says_when_cleaning_starts() -> None:
+    assert "starts as soon as you add a file" in webui.EMPTY
+
+
+@pytest.mark.parametrize("changes, picked, line", [
+    ([{}, {}], 0, "2 files: 2 clean"),
+    ([{}, {"after": ["GPS"]}, {"unchecked": ["x.emf"]}], 1,
+     "3 files: 1 clean, 1 partly checked, 1 with residual data"),
+    ([{}, {"unchecked": ["x.emf"]}, None], 2,
+     "3 files: 1 clean, 1 partly checked, 1 failed"),
+    ([{"after": ["GPS"]}], 0, "")])
+def test_batch_shows_the_result_that_needs_attention(
+        engine: pipeline.Engine, monkeypatch: pytest.MonkeyPatch,
+        changes: list[dict[str, Any] | None], picked: int,
+        line: str) -> None:
+    left = iter(changes)
+
+    def clean_one(*_: Any) -> dict[str, Any]:
+        change = next(left)
+        if change is None:
+            return webui._entry("a.jpg", None, "bad file")
+        return webui._entry("a.jpg", result(**change), None)
+
+    monkeypatch.setattr(webui, "_clean_one", clean_one)
+    old = [webui._entry("old.jpg", result(after=["GPS"]), None)]
+    out = webui.run_files(engine, ["a.jpg"] * len(changes), None, "same", 95,
+                          old, gr.Progress())
+    assert out[1]["value"] == picked + 1
+    page = out[2]["value"]
+    assert ("tw-batch" in page) is bool(line)
+    assert line in page
+    assert "tw-batch" not in webui.pick(out[0], 0)[0]["value"]
+
+
+def test_results_that_are_not_clean_say_what_to_do() -> None:
+    assert "remove them in the program that made the file" in (
+        webui.summary_html(result(after=["GPS"])))
+    assert "check them yourself before you share the file" in (
+        webui.summary_html(result(unchecked=["x.emf"])))
+    assert "https://docs.redcrew.ai/tracewipe/" in webui.NOTES
+
+
+def test_upload_area_and_slider_show_keyboard_focus() -> None:
+    assert ".tw-card button:focus-visible" in webui.CSS
+    assert ".tw-card input:not([type=radio]):focus-visible" in webui.CSS
+    assert ".tw-mode:focus-visible" in webui.CSS
+
+def test_messages_cannot_add_markup(engine: pipeline.Engine, tmp_path: Path,
+                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    shown: list[str] = []
+    monkeypatch.setattr(gr, "Warning", shown.append)
+    name = "".join(f"#{ord(c):02X}" for c in '<img src="http://e/x">')
+    src = tmp_path / "a.pdf"
+    src.write_bytes(f"%PDF-1.4\n1 0 obj\n<</Type/{name}/Pages 2 0 R>>\n"
+                    f"endobj\ntrailer<</Root 1 0 R>>\nstartxref\n9\n%%EOF"
+                    .encode())
+    webui.run_files(engine, [str(src)], None, "same", 95, [], gr.Progress())
+    webui.set_folder(engine, str(src / "<img>"))
+    assert len(shown) == 2
+    assert all("&lt;img" in text and "<" not in text for text in shown)
+
+
+def test_every_message_is_escaped() -> None:
+    source = Path(webui.__file__).read_text(encoding="utf-8")
+    assert source.count("gr.Warning(") == 1
+    assert "gr.Warning(html.escape(" in source
+
+
+def test_notes_are_shown_with_the_verdict() -> None:
+    page = webui.summary_html(result(notes=["reduced <16-bit>"]))
+    assert "Note: reduced &lt;16-bit&gt;" in page
+
+
+def test_new_results_are_announced_and_brought_into_view() -> None:
+    assert "Saved as " in webui.ANNOUNCE
+    assert "scrollIntoView" in webui.ANNOUNCE
+
+
+def test_image_output_fits_small_screens() -> None:
+    small = webui.CSS.split("@media (max-width: 400px)")[1]
+    assert "repeat(2, 1fr)" in small.split("} }")[0]
+
+
+def test_folder_is_applied_when_the_field_is_left(
+        engine: pipeline.Engine, tmp_path: Path) -> None:
+    demo = webui.build_app(engine, allow_folder=True)
+    events = {event for fn in demo.fns.values() if fn.name == "on_folder"
+              for _, event in fn.targets}
+    assert events == {"submit", "blur"}
+    webui.set_folder(engine, str(engine.output_dir))
+    assert not engine.output_dir.exists()
+
+
+
+def test_lost_pages_are_named_in_the_result(engine: pipeline.Engine,
+                                            tmp_path: Path) -> None:
+    pages = [Image.new("RGB", (20, 20), c) for c in ("red", "blue")]
+    src = tmp_path / "scan.tif"
+    pages[0].save(src, save_all=True, append_images=pages[1:])
+    r = pipeline.clean_file(engine, src, "scan.tif")
+    head, body = webui.verdict(r)
+    assert head == ("Partly checked: only the first of 2 pages or frames is "
+                    "in the copy")
+    assert "Keep the original" in body and "inspected" not in head + body
+    assert "pages missing" in webui._entry("scan.tif", r, None)["title"]
+    r.unchecked.append("another part")
+    assert "Not checked" in webui.verdict(r)[1]
+    r.after.append("a name")
+    assert "Keep the original" in webui.verdict(r)[1]
+
+
+def test_choices_are_visible_without_color() -> None:
+    assert "forced-colors: active" in webui.CSS
+    for mode in ("", "_dark"):
+        assert (getattr(webui.THEME, f"input_placeholder_color{mode}")
+                == "*body_text_color_subdued")

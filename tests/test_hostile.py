@@ -239,3 +239,55 @@ def test_pdf_file_id_is_removed(entry: bytes) -> None:
     b"\n%aaaa" * 60_000], ids=["spaced", "solid", "lines"])
 def test_pdf_late_comment_search_stays_linear(body: bytes) -> None:
     assert seconds(lambda: documents._late_comments(b"BI " + body)) < 3
+
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows batch files")
+@pytest.mark.parametrize("command", ["scan", "clean_image"])
+@pytest.mark.parametrize("name", [
+    "x&mkdir,ran&.png", "x&mkdir,ran&/photo.png", "%OS%.png"])
+def test_names_are_not_read_by_batch_tools(tmp_path: Path, command: str,
+                                           name: str) -> None:
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for tool in ("exiftool", "c2patool"):
+        (tools / f"{tool}.bat").write_text(
+            f'@echo %* >> "{tmp_path / "seen.txt"}"\r\n', encoding="ascii")
+    photo = tmp_path / "in" / name
+    photo.parent.mkdir(parents=True)
+    Image.new("RGB", (8, 8)).save(photo)
+    env = os.environ | {"PATH": f"{tools};{os.environ['PATH']}"}
+    subprocess.run(
+        [sys.executable, "-m", f"tracewipe.{command}", str(photo)],
+        cwd=tmp_path, env=env, capture_output=True, check=False)
+    assert not list(tmp_path.rglob("ran"))
+    seen = (tmp_path / "seen.txt").read_text()
+    assert "png" in seen and "Windows_NT" not in seen
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows batch files")
+@pytest.mark.parametrize("command", ["detect", "clean_image"])
+@pytest.mark.parametrize("folder, runs", [
+    ("plain", True), ("t&mkdir,ran&", False)])
+def test_batch_tools_need_a_plain_temporary_folder(
+        tmp_path: Path, command: str, folder: str, runs: bool) -> None:
+    tools, temp = tmp_path / "tools", tmp_path / folder
+    tools.mkdir()
+    temp.mkdir()
+    for tool in ("exiftool", "c2patool"):
+        (tools / f"{tool}.bat").write_text(
+            f'@echo No claim found\r\n@echo {tool} >> '
+            f'"{tmp_path / "seen.txt"}"\r\n', encoding="ascii")
+    photo = tmp_path / "a(1).png"
+    Image.new("RGB", (8, 8)).save(photo)
+    env = os.environ | {"PATH": f"{tools};{os.environ['PATH']}",
+                        "TEMP": str(temp), "TMP": str(temp),
+                        "PYTHONIOENCODING": "utf-8"}
+    done = subprocess.run(
+        [sys.executable, "-m", f"tracewipe.{command}", str(photo)],
+        cwd=tmp_path, env=env, capture_output=True, encoding="utf-8",
+        check=False)
+    assert not list(tmp_path.rglob("ran"))
+    assert (tmp_path / "seen.txt").exists() is runs
+    for tool in ("exiftool", "c2patool"):
+        assert (f"{tool} was not run" in done.stdout) is not runs

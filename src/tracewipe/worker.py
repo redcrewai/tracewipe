@@ -80,9 +80,13 @@ class Worker:
         except OSError:
             return
 
+    @property
+    def spent(self) -> int:
+        return round(TIME_LIMIT / POLL_SECONDS) - self._ticks
+
     @contextmanager
-    def one_file(self) -> Iterator[None]:
-        self._ticks = round(TIME_LIMIT / POLL_SECONDS)
+    def one_file(self, spent: int = 0) -> Iterator[None]:
+        self._ticks = round(TIME_LIMIT / POLL_SECONDS) - spent
         self._sharing = True
         try:
             yield

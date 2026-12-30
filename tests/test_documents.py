@@ -1,18 +1,21 @@
 import base64
 import io
 import random
+import time
 import zipfile
 import zlib
 from pathlib import PurePosixPath
 from typing import Any
 import pytest
+from lxml import etree
 from PIL import Image, PngImagePlugin
 from pypdf import PdfReader, PdfWriter
+from pypdf.errors import DependencyError
 from pypdf.generic import (ArrayObject, ByteStringObject, DictionaryObject,
                            NameObject, NumberObject, StreamObject,
                            TextStringObject)
 from tracewipe import documents
-from samples import (OFFICE_SECRETS, PDF_SECRETS, W15_NS, W_NS,
+from samples import (CP_NS, OFFICE_SECRETS, PDF_SECRETS, W15_NS, W_NS,
                      jpeg_with_exif, make_docx, make_pdf, pdf_text,
                      png_with_private_text, zip_members)
 
@@ -74,12 +77,40 @@ def test_text_cleaning_is_idempotent() -> None:
     assert documents.text_findings(segments) == []
 
 
-def test_decode_text_variants() -> None:
-    assert documents.decode_text(b"\xef\xbb\xbfhi") == ("hi",
-                                                        "UTF-8 with BOM")
-    assert documents.decode_text("hi".encode("utf-16"))[0] == "hi"
-    assert documents.decode_text(b"caf\xe9") == ("caf\u00e9",
-                                                 "Windows-1252")
+@pytest.mark.parametrize("data, text", [
+    ("caf\u00e9".encode(), "caf\u00e9"),
+    (b"\xef\xbb\xbfhi", "hi"),
+    (b"\xff\xfe" + "hi".encode("utf-16-le"), "hi"),
+    (b"\xfe\xff" + "hi".encode("utf-16-be"), "hi"),
+    (b"caf\xe9", None), (b"\xff\xfeh", None), (b"\xef\xbb\xbf\xe9", None),
+    ("\u3053\u308c".encode("iso2022_jp"), None),
+    ("\uc548\ub155".encode("iso2022_kr"), None),
+    ("\u043f\u0440\u0438 \u0432\n".encode("utf-16-le"), None),
+    ("\u043f\u0440\u0438 \u0432\n".encode("utf-16-be"), None),
+    ("hi there\n".encode("utf-16-le"), None),
+    ("Wait\u2026 I am here".encode("utf-16-le"), None),
+    ("Wait\u2026 I am here".encode("utf-16-be"), None),
+    ("\u201cYes\u201d \u2022 no\u2122".encode("utf-16-le"), None),
+    ("\u0928\u092e \u0926\u0941".encode("utf-16-le"), None),
+    (b"name\tage\nanna\x00\t41\n", "name\tage\nanna\x00\t41\n"),
+    (b"hidden\x00 zero", "hidden\x00 zero"), (b"\t\t\n", "\t\t\n"),
+    (b"", ""),
+    (b"\x1b[31mred\x1b(B\x1b[m", "\x1b[31mred\x1b(B\x1b[m")])
+def test_decode_text_keeps_the_encoding(data: bytes,
+                                        text: str | None) -> None:
+    decoded, bom, codec = documents.decode_text(data)
+    assert decoded == text
+    if decoded is not None:
+        assert bom + decoded.encode(codec) == data
+
+
+def test_leading_comments_do_not_hang_the_html_check() -> None:
+    comments = "<!-- a -->\n" * 5000
+    started = time.perf_counter()
+    assert documents.unchecked_markup(comments + "# Title\n", ".md") == []
+    assert documents.unchecked_markup("<!-- x" * 5000, ".md") == []
+    assert documents.unchecked_markup(comments + "<html>", ".md")
+    assert time.perf_counter() - started < 5
 
 
 def test_office_package_cleaned_by_independent_check() -> None:
@@ -154,18 +185,21 @@ def test_office_jpeg_stripped_without_reencoding() -> None:
         assert after.tobytes() == before.tobytes()
 
 
-def test_office_rotated_jpeg_is_rebuilt_upright() -> None:
+def test_office_rotated_jpeg_keeps_its_pixels() -> None:
     exif = Image.Exif()
     exif[0x0112] = 6
     buf = io.BytesIO()
-    Image.new("RGB", (16, 8), (200, 40, 40)).save(buf, "JPEG",
-                                                  exif=exif.tobytes())
+    photo = Image.new("RGB", (16, 8), (200, 40, 40))
+    photo.paste((20, 40, 200), (0, 0, 8, 8))
+    photo.save(buf, "JPEG", exif=exif.tobytes())
     data = office_with_media("word/media/image1.jpeg", buf.getvalue())
     media = zip_members(documents.clean_office(data)[0])[
         "word/media/image1.jpeg"]
-    with Image.open(io.BytesIO(media)) as img:
-        assert img.size == (8, 16)
-        assert not img.getexif()
+    with (Image.open(buf) as before,
+          Image.open(io.BytesIO(media)) as after):
+        assert after.size == (16, 8)
+        assert after.tobytes() == before.tobytes()
+        assert not after.getexif()
 
 
 def rename_part(data: bytes, old: str, new: str,
@@ -1668,6 +1702,18 @@ def test_pdf_local_paths_are_reported(action: DictionaryObject) -> None:
     assert "janedoe" in found[0] and found[0].endswith("(retained)")
 
 
+@pytest.mark.parametrize("text, found", [
+    ("C:\\Users\\jane\\a.jpg", True),
+    ("C:\\Users\\jane\\a.jpg\n", True),
+    ("Photo:\r\nC:\\Users\\jane\\a.jpg", True), ("A caption\n", False),
+    ("\x01C:\\\x02\x03", False)])
+def test_pdf_paths_in_text_with_line_breaks_are_reported(
+        text: str, found: bool) -> None:
+    data = pdf_with("/StructTreeRoot", pdf_dict(Alt=TextStringObject(text)))
+    assert any(line.startswith("File path in object ") for line in
+               documents.inspect_pdf(data).findings) is found
+
+
 def test_pdf_web_links_are_not_reported() -> None:
     data = pdf_with("/OpenAction", pdf_dict(
         S=NameObject("/URI"),
@@ -1877,3 +1923,714 @@ def test_pdf_color_profile_text_is_reported(text: str,
     found = [f for f in documents.inspect_pdf(data).findings
              if f.startswith("Color profile text")]
     assert bool(found) is reported
+
+
+PC_NS = "http://schemas.microsoft.com/office/powerpoint/2013/main/command"
+CHANGES_REL = ("http://schemas.microsoft.com/office/2016/11/relationships/"
+               "changesInfo")
+CHANGES = (f'<pc:chgInfo xmlns:pc="{PC_NS}"><pc:docChgLst><pc:chgData '
+           f'name="Jane Doe" userId="S::jane@example.com" providerId="AD" '
+           f'clId="Web-1" dt="2026-01-02T03:04:05"/></pc:docChgLst>'
+           f'</pc:chgInfo>').encode()
+
+
+def test_office_coauthoring_history_is_removed() -> None:
+    types = zip_members(make_docx())["[Content_Types].xml"].replace(
+        b"</Types>", b'<Override PartName="/ppt/changesInfos/changesInfo1.xml'
+        b'" ContentType="application/vnd.ms-powerpoint.changesinfo+xml"/>'
+        b"</Types>")
+    rels = (f'<Relationships xmlns="{RELS_NS}"><Relationship Id="r1" '
+            f'Type="{CHANGES_REL}" Target="changesInfos/changesInfo1.xml"/>'
+            f'<Relationship Id="r2" Type="{DOC_REL}/theme" '
+            f'Target="theme/theme1.xml"/></Relationships>').encode()
+    data = docx_with({"[Content_Types].xml": types,
+                      "ppt/_rels/presentation.xml.rels": rels,
+                      "ppt/changesInfos/changesInfo1.xml": CHANGES})
+    before = documents.inspect_office(data)
+    assert ("Co-authoring history: changesInfos/changesInfo1.xml"
+            in before.findings)
+    assert "Jane Doe" in before.values
+    cleaned = documents.clean_office(data)[0]
+    members = zip_members(cleaned)
+    assert "ppt/changesInfos/changesInfo1.xml" not in members
+    assert b"changesInfo" not in b"".join(members.values())
+    assert b"theme1.xml" in members["ppt/_rels/presentation.xml.rels"]
+    assert not any("history" in f
+                   for f in documents.inspect_office(cleaned).findings)
+
+
+def test_office_coauthoring_times_are_removed() -> None:
+    kind = ("http://schemas.microsoft.com/office/2015/10/relationships/"
+            "revisionInfo")
+    rels = (f'<Relationships xmlns="{RELS_NS}"><Relationship Id="r1" '
+            f'Type="{kind}" Target="revisionInfo.xml"/></Relationships>')
+    data = docx_with({
+        "ppt/_rels/presentation.xml.rels": rels.encode(),
+        "ppt/revisionInfo.xml":
+            b'<r:revInfo xmlns:r="http://schemas.microsoft.com/office/'
+            b'powerpoint/2015/10/main"><r:revLst><r:client id="{1}" v="2" '
+            b'dt="2026-01-02T03:04:05"/></r:revLst></r:revInfo>'})
+    assert ("Co-authoring history: revisionInfo.xml"
+            in documents.inspect_office(data).findings)
+    members = zip_members(documents.clean_office(data)[0])
+    assert "ppt/revisionInfo.xml" not in members
+    assert b"revisionInfo" not in b"".join(members.values())
+
+
+def test_office_unlinked_coauthoring_names_are_removed() -> None:
+    name = "ppt/changesInfos/changesInfo1.xml"
+    cleaned = documents.clean_office(docx_with({name: CHANGES}))[0]
+    part = zip_members(cleaned)[name]
+    assert b"Jane" not in part and b"jane" not in part
+
+
+def excel_notes(*texts: str, author: str = "Jane Doe") -> bytes:
+    notes = "".join(f'<comment ref="A{i}" authorId="0"><text>{text}</text>'
+                    f'</comment>' for i, text in enumerate(texts, 1))
+    return (f'<comments xmlns="{SS_NS}"><authors><author>{author}</author>'
+            f'</authors><commentList>{notes}</commentList></comments>'
+            ).encode()
+
+
+@pytest.mark.parametrize("text, kept", [
+    ("<r><t>Jane Doe:</t></r><r><t>\nCheck this</t></r>",
+     b"<r><t>Author:</t></r><r><t>\nCheck this</t></r>"),
+    ("<t>Jane Doe:\nCheck this</t>", b"<t>Author:\nCheck this</t>")])
+def test_office_excel_note_prefix_is_removed(text: str, kept: bytes) -> None:
+    data = docx_with({"xl/comments1.xml": excel_notes(text)})
+    values = documents.inspect_office(data).values
+    cleaned = documents.clean_office(data)[0]
+    assert kept in zip_members(cleaned)["xl/comments1.xml"]
+    assert documents.office_value_residuals(cleaned, values) == []
+
+
+def test_office_excel_note_authors_stay_different() -> None:
+    thread = "tc={0B3C5E1A-1111-2222-3333-444455556666}"
+    names = ["Jane Doe", thread, "John Roe", "Author"]
+    authors = "</author><author>".join(names)
+    data = docx_with({"xl/comments1.xml": excel_notes(
+        "<t>Check this</t>", author=authors)})
+    before = documents.inspect_office(data)
+    assert {"Jane Doe", "John Roe"} <= before.values
+    assert not any(thread in line for line in before.findings)
+    cleaned = documents.clean_office(data)[0]
+    part = zip_members(cleaned)["xl/comments1.xml"]
+    assert [el.text for el in etree.fromstring(part).iter(
+        f"{{{SS_NS}}}author")] == ["Author", thread, "Author 2", "Author 3"]
+    assert not any("author" in line for line in
+                   documents.inspect_office(cleaned).findings)
+    assert zip_members(documents.clean_office(cleaned)[0])[
+        "xl/comments1.xml"] == part
+
+
+def test_office_name_inside_an_excel_note_is_reported() -> None:
+    data = docx_with({"xl/comments1.xml": excel_notes(
+        "<t>Ask Jane Doe: she knows</t>")})
+    values = documents.inspect_office(data).values
+    cleaned = documents.clean_office(data)[0]
+    assert b"Ask Jane Doe: she knows" in zip_members(cleaned)[
+        "xl/comments1.xml"]
+    assert ("Identity value 'Jane Doe' still present in xl/comments1.xml"
+            in documents.office_value_residuals(cleaned, values))
+
+
+@pytest.mark.parametrize("kind, target", [
+    ("externalLinkPath", "https://x-my.sharepoint.com/personal/jane/P.xlsx"),
+    ("externalLinkPath", "Pay.xlsx"),
+    ("xlExternalLinkPath/xlPathMissing", "Pay.xlsx")])
+def test_office_links_to_other_workbooks_are_reported(kind: str,
+                                                      target: str) -> None:
+    data = docx_with({"xl/externalLinks/_rels/externalLink1.xml.rels":
+                      external_rel(kind, target)})
+    after = documents.inspect_office(documents.clean_office(data)[0]).findings
+    assert (f"Link to another workbook: {target} (retained; can hold values "
+            f"copied from it)") in after
+
+
+CLOUD_FILE = "https://x-my.sharepoint.com/personal/jane/Pay.xlsx"
+
+
+@pytest.mark.parametrize("name, part, shown", [
+    ("word/charts/_rels/chart1.xml.rels",
+     external_rel("oleObject", CLOUD_FILE), CLOUD_FILE),
+    ("ppt/slides/_rels/slide1.xml.rels",
+     external_rel("package", CLOUD_FILE), CLOUD_FILE),
+    ("word/header1.xml", word_part(
+        f'<w:instrText> LINK Excel.Sheet.12 "{CLOUD_FILE}" \\a '
+        f'</w:instrText>'),
+     f'LINK Excel.Sheet.12 "{CLOUD_FILE}" \\a')],
+    ids=["chart", "package", "field"])
+def test_office_links_to_files_in_the_cloud_are_reported(
+        name: str, part: bytes, shown: str) -> None:
+    cleaned = documents.clean_office(docx_with({name: part}))[0]
+    assert zip_members(cleaned)[name] == part
+    assert (f"Link to another file: {shown} (retained; can hold values "
+            f"copied from it)") in documents.inspect_office(cleaned).findings
+
+
+def bound_control(mapping: str, store: str, text: str) -> str:
+    return (f'<w:sdt><w:sdtPr><w:dataBinding w:prefixMappings="{mapping}" '
+            f'w:xpath="/a:b[1]" w:storeItemID="{store}"/><w:text/></w:sdtPr>'
+            f'<w:sdtContent><w:r><w:t>{text}</w:t></w:r></w:sdtContent>'
+            f'</w:sdt>')
+
+
+CORE_STORE = "{6C3C8BC8-F283-45AE-878A-BAB7291924A1}"
+APP_STORE = "{6668398D-A668-4E3E-A5EB-62B293D839F1}"
+COVER_STORE = "{55AF091B-3C7A-41E3-B477-F2FDAA23CFDA}"
+
+
+def test_office_text_shown_from_properties_is_kept() -> None:
+    parts = (bound_control(f"xmlns:a='{CP_NS}'", CORE_STORE, "Whale Report"),
+             bound_control("", APP_STORE.lower(), "Otter Works"),
+             bound_control(f"xmlns:a='{CP_NS}'", "", "Penguin"))
+    kept = bound_control("xmlns:a='urn:x'", COVER_STORE, "1 May")
+    data = docx_with({"word/header1.xml": word_part("".join(parts) + kept)})
+    cleaned = zip_members(documents.clean_office(data)[0])["word/header1.xml"]
+    for text in (b"Whale Report", b"Otter Works", b"Penguin", b"1 May"):
+        assert text in cleaned
+    assert cleaned.count(b"<w:sdt>") == 4
+    assert cleaned.count(b"dataBinding") == 1
+    assert COVER_STORE.encode() in cleaned
+
+
+def stamped_pdf(on_child: bool) -> bytes:
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(signed_pdf())))
+    field = writer._root_object["/AcroForm"]["/Fields"][0].get_object()
+    stamp = pdf_stream(b"BT (Digitally signed by JANE SIGNER) Tj ET")
+    look = pdf_dict(N=writer._add_object(stamp))
+    if on_child:
+        child = writer._add_object(pdf_dict(
+            Subtype=NameObject("/Widget"), AP=look))
+        field[NameObject("/Kids")] = ArrayObject([child])
+    else:
+        field[NameObject("/AP")] = look
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("on_child", [False, True])
+def test_pdf_signature_stamp_is_removed(on_child: bool) -> None:
+    data = stamped_pdf(on_child)
+    assert "JANE SIGNER" in pdf_text(data)
+    cleaned = documents.clean_pdf(data)[0]
+    assert "JANE SIGNER" not in pdf_text(cleaned)
+    assert "Signature1" in pdf_text(cleaned)
+
+
+def test_pdf_nested_custom_text_is_reported() -> None:
+    record = pdf_dict(ACME_Author=TextStringObject("Jane Doe"),
+                      MC_1=NumberObject(4))
+    data = pdf_with("/Resources", pdf_dict(Properties=pdf_dict(MC0=record)),
+                    True)
+    after = documents.inspect_pdf(documents.clean_pdf(data)[0]).findings
+    assert "Custom data /ACME_Author: Jane Doe (retained)" in after
+    assert not any("MC_1" in f for f in after)
+
+
+def test_pdf_private_record_keys_are_not_called_retained() -> None:
+    data = pdf_with("/PieceInfo", pdf_dict(
+        ACME_Author=TextStringObject("Jane Doe")))
+    assert not any("retained" in f and "ACME" in f
+                   for f in documents.inspect_pdf(data).findings)
+
+
+@pytest.mark.parametrize("name", ["DCT", "DCTDecode"])
+def test_pdf_inline_jpeg_is_reported_unchecked(name: str) -> None:
+    content = f"q BI /W 8 /H 8 /CS /G /F /{name} ID ".encode() + (
+        jpeg_with_exif()) + b"\nEI Q"
+    data = pdf_with_content([pdf_stream(content)])
+    cleaned = documents.clean_pdf(data)[0]
+    assert ("1 JPEG image inside page code (not inspected)"
+            in documents.inspect_pdf(cleaned).unchecked)
+
+
+def test_pdf_other_inline_image_is_not_called_unchecked() -> None:
+    data = pdf_with_content([pdf_stream(
+        b"BI /W 4 /H 2 /F /A85 ID%5sdq~>\nEI Q")])
+    assert documents.inspect_pdf(data).unchecked == []
+
+
+CHART_NS = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+HOME_PATH = "C:\\Users\\janedoe\\[pay.xlsx]Sheet1"
+
+
+@pytest.mark.parametrize("part", [
+    f'<pivotCacheRecords xmlns="{SS_NS}"><r><s v="Jane Doe"/></r>'
+    f'</pivotCacheRecords>',
+    f'<pivotCacheDefinition xmlns="{SS_NS}"><cacheFields><cacheField '
+    f'name="Name"><sharedItems><s v="Jane Doe"/></sharedItems></cacheField>'
+    f'</cacheFields></pivotCacheDefinition>'])
+def test_office_stored_pivot_data_is_reported(part: str) -> None:
+    data = docx_with({"xl/pivotCache/part1.xml": part.encode()})
+    cleaned = documents.clean_office(data)[0]
+    assert ("Stored pivot table data (retained; can hold source rows that "
+            "are no longer visible)") in documents.inspect_office(
+                cleaned).findings
+
+
+def test_office_pivot_without_stored_data_is_not_reported() -> None:
+    part = (f'<pivotCacheDefinition xmlns="{SS_NS}"><cacheFields>'
+            f'<cacheField name="Name"><sharedItems/></cacheField>'
+            f'</cacheFields></pivotCacheDefinition>').encode()
+    found = documents.inspect_office(docx_with(
+        {"xl/pivotCache/pivotCacheDefinition1.xml": part})).findings
+    assert not any("pivot table data" in f for f in found)
+
+
+@pytest.mark.parametrize("target, shown", [
+    ("../../jane.doe/Desktop/pay.xlsx", True), ("pay.xlsx", True),
+    ("//server/jane/pay.xlsx", True), ("/C/Users/jane/pay.xlsx", True),
+    ("https://example.com/a", False), ("mailto:a@example.com", False),
+    ("#Sheet2!A1", False), ("www.example.com", False)])
+def test_office_links_without_a_web_address_are_reported(
+        target: str, shown: bool) -> None:
+    found = documents.inspect_office(docx_with({
+        "word/_rels/header1.xml.rels":
+            external_rel("hyperlink", target)})).findings
+    assert (f"Link to a local file: {target} (retained)" in found) is shown
+
+
+@pytest.mark.parametrize("name, part", [
+    ("xl/worksheets/sheet1.xml",
+     f'<worksheet xmlns="{SS_NS}"><c t="str"><f>CELL("filename")</f>'
+     f'<v>{HOME_PATH}</v></c></worksheet>'),
+    ("xl/worksheets/sheet1.xml",
+     f'<worksheet xmlns="{SS_NS}"><c><f>\'{HOME_PATH}\'!A1</f></c>'
+     f'<c><f>\'{HOME_PATH}\'!A1</f></c></worksheet>'),
+    ("xl/charts/chart1.xml",
+     f'<c:chart xmlns:c="{CHART_NS}"><c:f>\'{HOME_PATH}\'!A1</c:f>'
+     f'</c:chart>')])
+def test_office_paths_in_formulas_are_reported_once(name: str,
+                                                    part: str) -> None:
+    found = documents.inspect_office(docx_with({name: part.encode()})
+                                     ).findings
+    assert len([f for f in found if "janedoe" in f
+                and f.startswith(f"File path in {name}")]) == 1
+
+
+@pytest.mark.parametrize("kind", ["/Launch", "/GoToR"])
+@pytest.mark.parametrize("target", [
+    "/C/Users/jane/pay.xlsx", "//server/jane/pay.pdf", "../jane/pay.pdf"])
+def test_pdf_file_targets_are_reported(kind: str, target: str) -> None:
+    for value in (TextStringObject(target),
+                  pdf_dict(Type=NameObject("/Filespec"),
+                           F=TextStringObject(target))):
+        data = pdf_with("/OpenAction", pdf_dict(S=NameObject(kind), F=value))
+        found = documents.inspect_pdf(documents.clean_pdf(data)[0]).findings
+        assert len([f for f in found if target in f]) == 1
+
+
+@pytest.mark.parametrize("text", [
+    "E = h\u03bd", "\u03bde", "SMS\u043a\u0430", "PDF\u043e\u043c",
+    "\u0622\u06dd\u0661", "\u0600\u0661", "\u070f\u0710",
+    "\u0d28\u0d4d\u200d", "\u0995\u09cd\u200d \u0995"])
+def test_text_keeps_letters_that_carry_meaning(text: str) -> None:
+    assert documents.scan_text(text)[0] == text
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("p\u0430yp\u0430l", "paypal"), ("a\u200d", "a"),
+    ("\u0d28\u0d4d\u200d\u200d", "\u0d28\u0d4d\u200d")])
+def test_text_still_removes_hidden_marks(text: str, expected: str) -> None:
+    assert documents.scan_text(text)[0] == expected
+
+
+def with_properties(core: str = "", app: str = "",
+                    custom: str = "") -> dict[str, bytes]:
+    return {
+        "docProps/core.xml": (
+            f'<cp:coreProperties xmlns:cp="{CP_NS}" '
+            f'xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            f'{core}</cp:coreProperties>').encode(),
+        "docProps/app.xml": (
+            f'<Properties xmlns="{APP_NS}" xmlns:vt="{VT_NS}">{app}'
+            f'</Properties>').encode(),
+        "docProps/custom.xml": (
+            f'<Properties xmlns="{PROPS_NS}" xmlns:vt="{VT_NS}">{custom}'
+            f'</Properties>').encode()}
+
+
+def left_after_cleaning(parts: dict[str, bytes]) -> list[str]:
+    data = docx_with(parts)
+    before = documents.inspect_office(data)
+    cleaned = documents.clean_office(data)[0]
+    return documents.office_value_residuals(cleaned, before.values)
+
+
+def style_part(name: str) -> dict[str, bytes]:
+    return {"word/styles.xml": (
+        f'<w:styles xmlns:w="{W_NS}"><w:style w:styleId="{name}">'
+        f'<w:name w:val="{name}"/></w:style></w:styles>').encode()}
+
+
+@pytest.mark.parametrize("name, properties", [
+    ("Normal", {"app": "<Template>Normal</Template>"}),
+    ("Normal.dotm", {"app": "<Template>Normal.dotm</Template>"}),
+    ("Office Theme",
+     {"app": '<TitlesOfParts><vt:vector size="1" baseType="lpstr"><vt:lpstr>'
+             'Office Theme</vt:lpstr></vt:vector></TitlesOfParts>'}),
+    ("Microsoft Office Word",
+     {"app": "<Application>Microsoft Office Word</Application>"}),
+    ("16.0000", {"app": "<AppVersion>16.0000</AppVersion>"}),
+    ("en-US", {"core": "<dc:language>en-US</dc:language>"}),
+    ("ShortT", {"custom": '<property name="ShortT"><vt:lpwstr>Acme Tower'
+                          '</vt:lpwstr></property>'}),
+    ("false", {"custom": '<property name="Checked"><vt:bool>false</vt:bool>'
+                         '</property>'}),
+    ("0x0101", {"custom": '<property name="ContentTypeId"><vt:lpwstr>0x0101'
+                          '</vt:lpwstr></property>'})])
+def test_office_technical_values_are_not_identities(
+        name: str, properties: dict[str, str]) -> None:
+    assert left_after_cleaning(
+        {**with_properties(**properties), **style_part(name)}) == []
+
+
+@pytest.mark.parametrize("name, properties", [
+    ("Jane Doe", {"core": "<dc:creator>Jane Doe</dc:creator>"}),
+    ("Tower plan", {"core": "<dc:title>Tower plan</dc:title>"}),
+    ("Acme Corp", {"app": "<Company>Acme Corp</Company>"}),
+    ("JaneDoe.dotm", {"app": "<Template>JaneDoe.dotm</Template>"}),
+    ("Acme Tower", {"custom": '<property name="ShortT"><vt:lpwstr>Acme Tower'
+                              '</vt:lpwstr></property>'})])
+def test_office_identities_are_still_searched_for(
+        name: str, properties: dict[str, str]) -> None:
+    assert left_after_cleaning(
+        {**with_properties(**properties), **style_part(name)}) == [
+            f"Identity value '{name}' still present in word/styles.xml"]
+
+
+def test_office_part_titles_are_removed() -> None:
+    app = ('<HeadingPairs><vt:vector size="2" baseType="variant"><vt:variant>'
+           '<vt:lpstr>Title</vt:lpstr></vt:variant><vt:variant><vt:i4>1'
+           '</vt:i4></vt:variant></vt:vector></HeadingPairs><TitlesOfParts>'
+           '<vt:vector size="2" baseType="lpstr"><vt:lpstr>Old plan'
+           '</vt:lpstr><vt:lpstr>Budget</vt:lpstr></vt:vector>'
+           '</TitlesOfParts><Pages>1</Pages>')
+    data = docx_with(with_properties(app=app))
+    assert "Application property TitlesOfParts: Old plan Budget" in (
+        documents.inspect_office(data).findings)
+    part = zip_members(documents.clean_office(data)[0])["docProps/app.xml"]
+    assert b"Old plan" not in part and b"HeadingPairs" not in part
+    assert b"<Pages>1</Pages>" in part
+
+
+@pytest.mark.parametrize("user, message", [
+    ("", "restrictions"), ("secret", "password-protected")])
+def test_encrypted_pdfs_say_why_they_are_refused(user: str,
+                                                 message: str) -> None:
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(make_pdf())))
+    writer.encrypt(user, "owner", algorithm="RC4-128")
+    out = io.BytesIO()
+    writer.write(out)
+    for step in (documents.inspect_pdf, documents.clean_pdf):
+        with pytest.raises(ValueError, match=message):
+            step(out.getvalue())
+
+
+@pytest.mark.parametrize("key", [
+    "/DefaultGray", "/DefaultRGB", "/DefaultCMYK"])
+def test_pdf_default_color_spaces_are_not_custom_data(key: str) -> None:
+    space = ArrayObject([NameObject("/CalGray"), pdf_dict()])
+    assert not any(key in f for f in documents.inspect_pdf(
+        pdf_with(key, space)).findings)
+    assert f"Custom data {key} on the document (retained)" in (
+        documents.inspect_pdf(pdf_with(
+            key, TextStringObject("Jane Doe"))).findings)
+
+
+def test_pdf_encryption_that_cannot_be_read_is_refused(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*_: Any) -> None:
+        raise DependencyError("cryptography is required")
+
+    monkeypatch.setattr(documents, "PdfReader", fail)
+    with pytest.raises(ValueError, match="encrypted PDFs"):
+        documents.inspect_pdf(make_pdf())
+
+
+def test_link_to_the_default_template_is_not_an_identity() -> None:
+    rels = (f'<Relationships xmlns="{RELS_NS}"><Relationship Id="rId1" '
+            f'Type="{DOC_REL}/attachedTemplate" Target="Normal" '
+            f'TargetMode="External"/></Relationships>').encode()
+    assert left_after_cleaning({"word/_rels/settings.xml.rels": rels,
+                                **style_part("Normal")}) == []
+
+
+OFFICE_RELS = ("http://schemas.openxmlformats.org/officeDocument/2006/"
+               "relationships")
+BIBLIOGRAPHY = ("http://schemas.openxmlformats.org/officeDocument/2006/"
+                "bibliography")
+PRINTER = "\\\\server\\jane".encode("utf-16-le")
+
+
+def printer_rel(target: str) -> bytes:
+    return (f'<Relationships xmlns="{RELS_NS}"><Relationship Id="rId7" '
+            f'Type="{DOC_REL}/printerSettings" Target="{target}"/>'
+            f'</Relationships>').encode()
+
+
+@pytest.mark.parametrize("folder, name, markup", [
+    ("xl/worksheets", "sheet1.xml",
+     f'<worksheet xmlns="{SS_NS}" xmlns:r="{OFFICE_RELS}"><pageSetup '
+     f'orientation="landscape" r:id="rId7"/></worksheet>'),
+    ("word", "extra.xml",
+     f'<w:sectPr xmlns:w="{W_NS}" xmlns:r="{OFFICE_RELS}">'
+     f'<w:printerSettings r:id="rId7"/><w:pgSz w:orient="landscape"/>'
+     f'</w:sectPr>')])
+def test_office_printer_settings_are_removed(folder: str, name: str,
+                                             markup: str) -> None:
+    top = folder.split("/")[0]
+    target = f"/{top}/printerSettings/printerSettings1.bin"
+    data = docx_with({f"{folder}/{name}": markup.encode(),
+                      f"{folder}/_rels/{name}.rels": printer_rel(target),
+                      target[1:]: PRINTER})
+    assert f"Printer settings: {target}" in (
+        documents.inspect_office(data).findings)
+    cleaned = documents.clean_office(data)[0]
+    members = zip_members(cleaned)
+    assert target[1:] not in members
+    assert b"rId7" not in members[f"{folder}/{name}"]
+    assert b"landscape" in members[f"{folder}/{name}"]
+    assert b"rId7" not in members[f"{folder}/_rels/{name}.rels"]
+    after = documents.inspect_office(cleaned)
+    assert not any("rinter" in f for f in after.findings + after.unchecked)
+
+
+def test_only_printer_data_is_dropped_with_printer_settings() -> None:
+    data = docx_with({
+        "word/_rels/extra.xml.rels": printer_rel("/word/document.xml")})
+    assert "word/document.xml" in zip_members(documents.clean_office(data)[0])
+
+
+@pytest.mark.parametrize("part, shown", [
+    (f'<b:Sources xmlns:b="{BIBLIOGRAPHY}" StyleName="APA" '
+     f'SelectedStyle="\\APA.XSL"/>', False),
+    (f'<b:Sources xmlns:b="{BIBLIOGRAPHY}"><b:Source/></b:Sources>', True),
+    (f'<b:Sources xmlns:b="{BIBLIOGRAPHY}"><!--Jane--></b:Sources>', True),
+    (f'<!--Jane--><b:Sources xmlns:b="{BIBLIOGRAPHY}"/>', True),
+    (f'<b:Sources xmlns:b="{BIBLIOGRAPHY}">Jane</b:Sources>', True),
+    (f'<b:Sources xmlns:b="{BIBLIOGRAPHY}" Owner="Jane"/>', True),
+    (f'<b:Sources xmlns:b="{BIBLIOGRAPHY}" '
+     f'SelectedStyle="C:\\Users\\jane\\a.xsl"/>', True),
+    ('<Sources/>', True), ('<b:Sources', True)])
+def test_office_empty_bibliography_is_not_reported(part: str,
+                                                   shown: bool) -> None:
+    found = documents.inspect_office(docx_with(
+        {"customXml/item1.xml": part.encode()})).findings
+    assert any(f.startswith("Custom XML data part") for f in found) is shown
+
+
+def test_pdf_information_on_sections_is_removed() -> None:
+    info = pdf_dict(Author=TextStringObject("Jane Doe"),
+                    Creator=TextStringObject("Acme Writer"),
+                    Title=TextStringObject("Old plan"))
+    data = pdf_with("/StructTreeRoot", pdf_dict(
+        Type=NameObject("/StructTreeRoot"),
+        RoleMap=pdf_dict(Author=NameObject("/Span")),
+        K=pdf_dict(S=NameObject("/Part"), Info=info)))
+    before = documents.inspect_pdf(data)
+    assert any("Jane Doe" in f for f in before.findings)
+    cleaned = documents.clean_pdf(data)[0]
+    assert not any("Jane Doe" in f or "Old plan" in f
+                   for f in documents.inspect_pdf(cleaned).findings)
+    assert documents.pdf_value_residuals(cleaned, before.values) == []
+    tree = PdfReader(io.BytesIO(cleaned)).root_object["/StructTreeRoot"]
+    assert tree["/RoleMap"]["/Author"] == "/Span"
+    assert tree["/K"]["/S"] == "/Part"
+
+
+def field_paragraph(code: str, *shown: str) -> str:
+    runs = "".join(f"<w:r><w:t>{text}</w:t></w:r>" for text in shown)
+    return (f'<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r>'
+            f'<w:instrText>{code}</w:instrText></w:r><w:r>'
+            f'<w:fldChar w:fldCharType="separate"/></w:r>{runs}<w:r>'
+            f'<w:fldChar w:fldCharType="end"/></w:r></w:p>')
+
+
+SHOWN_PATH = "S:\\Jane Doe\\plan.docx"
+
+
+@pytest.mark.parametrize("content, shown", [
+    (field_paragraph(" FILENAME \\p ", "S:\\Jane", " Doe\\plan.docx"), True),
+    (field_paragraph("filename \\* Upper \\p", SHOWN_PATH), True),
+    (f'<w:p><w:fldSimple w:instr="FILENAME \\p"><w:r><w:t>{SHOWN_PATH}'
+     f'</w:t></w:r></w:fldSimple></w:p>', True),
+    (field_paragraph(" FILENAME ", "plan.docx"), False),
+    (field_paragraph(" PAGE ", SHOWN_PATH), False),
+    (f"<w:p><w:r><w:t>{SHOWN_PATH}</w:t></w:r></w:p>", False)])
+def test_word_file_path_fields_are_reported(content: str,
+                                            shown: bool) -> None:
+    part = f'<w:ftr xmlns:w="{W_NS}">{content}</w:ftr>'.encode()
+    cleaned = documents.clean_office(docx_with({"word/footer1.xml": part}))[0]
+    expected = f"File path in word/footer1.xml: {SHOWN_PATH} (retained)"
+    found = documents.inspect_office(cleaned).findings
+    assert found.count(expected) == shown
+    assert any("File path" in f for f in found) is shown
+    text = zip_members(cleaned)["word/footer1.xml"]
+    assert b"plan.docx" in text
+
+def test_word_style_revision_ids_are_removed() -> None:
+    members = zip_members(make_docx())
+    members["word/styles.xml"] = (
+        f'<w:styles xmlns:w="{W_NS}"><w:style w:styleId="a">'
+        f'<w:name w:val="a"/><w:rsid w:val="007F31C2"/></w:style>'
+        f"</w:styles>").encode()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, part in members.items():
+            zf.writestr(name, part)
+    data = documents.clean_office(buf.getvalue())[0]
+    assert b"007F31C2" not in zip_members(data)["word/styles.xml"]
+    assert b"styleId" in zip_members(data)["word/styles.xml"]
+    found = documents._inspect_xml
+    result, counts = documents.Inspection(), documents.Counter()
+    found("word/styles.xml", members["word/styles.xml"], "", result, counts,
+          set())
+    assert counts["rsid"] == 1
+
+
+def written(writer: PdfWriter) -> bytes:
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+def test_pdf_review_status_loses_the_reviewer() -> None:
+    writer = PdfWriter()
+    page = writer.add_blank_page(100, 100)
+    note = DictionaryObject({
+        NameObject("/Type"): NameObject("/Annot"),
+        NameObject("/Subtype"): NameObject("/Text"),
+        NameObject("/Rect"): ArrayObject([NumberObject(0)] * 4),
+        NameObject("/StateModel"): TextStringObject("Review"),
+        NameObject("/State"): TextStringObject("Accepted"),
+        NameObject("/RC"): TextStringObject("<p>set by Jane Doe</p>"),
+        NameObject("/Contents"): TextStringObject(
+            "Accepted set by Jane Doe")})
+    page[NameObject("/Annots")] = ArrayObject([writer._add_object(note)])
+    data = written(writer)
+    assert any("Accepted set by Jane Doe" in f
+               for f in documents.inspect_pdf(data).findings)
+    cleaned = documents.clean_pdf(data)[0]
+    assert "Jane" not in pdf_text(cleaned)
+    assert "Accepted" in pdf_text(cleaned)
+    assert documents.inspect_pdf(cleaned).findings == []
+
+
+def test_deleted_pdf_page_is_removed() -> None:
+    writer = PdfWriter()
+    writer.add_blank_page(100, 100)
+    gone = DictionaryObject({
+        NameObject("/Type"): NameObject("/Page"),
+        NameObject("/Secret"): TextStringObject("SECRET_PAGE")})
+    writer.root_object[NameObject("/StructTreeRoot")] = DictionaryObject({
+        NameObject("/Type"): NameObject("/StructTreeRoot"),
+        NameObject("/Pg"): writer._add_object(gone)})
+    data = written(writer)
+    assert any("deleted page" in f
+               for f in documents.inspect_pdf(data).findings)
+    cleaned = documents.clean_pdf(data)[0]
+    assert "SECRET_PAGE" not in pdf_text(cleaned)
+    assert len(PdfReader(io.BytesIO(cleaned)).pages) == 1
+    assert documents.inspect_pdf(cleaned).findings == []
+
+
+def test_pdf_c2pa_manifest_is_named() -> None:
+    writer = PdfWriter()
+    writer.add_blank_page(100, 100)
+    stream = StreamObject()
+    stream.set_data(b"manifest")
+    writer.root_object[NameObject("/AF")] = ArrayObject([
+        writer._add_object(DictionaryObject({
+            NameObject("/Type"): NameObject("/Filespec"),
+            NameObject("/AFRelationship"): NameObject("/C2PA_Manifest"),
+            NameObject("/EF"): DictionaryObject({
+                NameObject("/F"): writer._add_object(stream)})}))])
+    cleaned = documents.clean_pdf(written(writer))[0]
+    assert "C2PA manifest (retained)" in (
+        documents.inspect_pdf(cleaned).findings)
+
+@pytest.mark.parametrize("unit", [b"BI /DCT ", b"BI ", b"/DCT ", b"ID "])
+def test_repeated_picture_markers_do_not_hang(unit: bytes) -> None:
+    writer = PdfWriter()
+    page = writer.add_blank_page(100, 100)
+    stream = StreamObject()
+    stream.set_data(b"/DCT " + unit * (3_000_000 // len(unit)))
+    page[NameObject("/Contents")] = writer._add_object(stream.flate_encode())
+    data = written(writer)
+    started = time.perf_counter()
+    documents.inspect_pdf(data)
+    assert time.perf_counter() - started < 10
+
+
+@pytest.mark.parametrize("code, found", [
+    (b"BI /W 1 /F /DCT ID x EI", 1),
+    (b"BI /F [/A85 /DCTDecode] ID x EI BI /F /DCT ID y EI", 2),
+    (b"BI ID /F /DCT ID x EI", 1),
+    (b"BI /F /DCT" + b" " * 501 + b"ID x EI", 0),
+    (b"BI" + b" " * 501 + b"/DCT ID x EI", 0),
+    (b"BI /F \x03 /DCT ID x EI", 0), (b"/DCT ID BI ID x EI", 0),
+    (b"BI /F /DCTX ID x EI", 0)])
+def test_inline_jpegs_are_counted(code: bytes, found: int) -> None:
+    assert documents._count_inline_jpegs(code) == found
+
+
+
+def test_only_real_flags_keep_their_tags() -> None:
+    def flag(name: str) -> str:
+        tags = "".join(chr(0xE0000 + ord(c)) for c in name)
+        return f"\U0001F3F4{tags}\U000E007F"
+
+    real = "".join(map(flag, ("gbeng", "gbsct", "gbwls")))
+    assert documents.scan_text(real)[0] == real
+    assert documents.scan_text(flag("user42"))[0] == "\U0001F3F4"
+
+
+VML = ('<xml xmlns:v="urn:schemas-microsoft-com:vml" '
+       'xmlns:o="urn:schemas-microsoft-com:office:office" '
+       'xmlns:x="urn:schemas-microsoft-com:office:excel">'
+       '<v:shape id="s1" type="#t202"><v:imagedata o:relid="r1" '
+       'o:title="{}"/><x:ClientData ObjectType="Note"/></v:shape></xml>')
+
+
+def test_office_note_drawings_are_inspected() -> None:
+    name = "xl/drawings/vmlDrawing1.vml"
+    plain = VML.format("logo").encode()
+    cleaned = documents.clean_office(docx_with({name: plain}))[0]
+    assert zip_members(cleaned)[name] == plain
+    assert not any(name in u for u in
+                   documents.inspect_office(cleaned).unchecked)
+    data = docx_with({name: VML.format("C:\\Users\\jane\\logo").encode()})
+    assert any("jane" in f for f in documents.inspect_office(data).findings)
+    part = zip_members(documents.clean_office(data)[0])[name]
+    assert b"jane" not in part and b"ClientData" in part
+    broken = documents.inspect_office(docx_with({name: b"<xml><br></xml>"}))
+    assert any(name in u for u in broken.unchecked)
+
+
+@pytest.mark.parametrize("tag", ["FmlaMacro", "FmlaLink", "FmlaRange"])
+def test_paths_in_excel_buttons_are_reported(tag: str) -> None:
+    button = f"<x:{tag}>{{}}</x:{tag}></x:ClientData>"
+    drawing = VML.format("logo").replace("/></v:shape>",
+                                         f">{button}</v:shape>")
+    for target, expected in (("[1]!Go", False),
+                             ("'C:\\Users\\jane\\b.xlsm'!Go", True)):
+        data = docx_with({"xl/drawings/vmlDrawing1.vml":
+                          drawing.format(target).encode()})
+        cleaned = documents.clean_office(data)[0]
+        found = documents.inspect_office(cleaned).findings
+        assert any("jane" in f for f in found) is expected
+
+
+def test_office_old_link_list_is_removed() -> None:
+    name = "docProps/app.xml"
+    part = (b'<Properties xmlns="http://schemas.openxmlformats.org/'
+            b'officeDocument/2006/extended-properties"><Pages>1</Pages>'
+            b"<HLinks>file:///C:/Users/jane/a.docx</HLinks></Properties>")
+    data = docx_with({name: part})
+    assert any("HLinks" in f and "jane" in f
+               for f in documents.inspect_office(data).findings)
+    cleaned = zip_members(documents.clean_office(data)[0])[name]
+    assert b"jane" not in cleaned and b"Pages" in cleaned

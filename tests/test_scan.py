@@ -1,7 +1,9 @@
+import os
 import sys
 from pathlib import Path
+from typing import Any
 import pytest
-from PIL import Image
+from PIL import Image, PngImagePlugin
 from tracewipe import scan
 from samples import ai_sample, jpeg_with_exif, make_docx, make_pdf
 
@@ -136,6 +138,9 @@ def test_clean_writes_copies_to_output_folder(
     assert line.startswith("[clean]")
     assert "hidden.clean.txt" in line
     assert "Cleaned 5 files" in out
+    removed = [x.strip() for x in out.splitlines() if "removed: " in x]
+    assert "removed: C2PA manifest" in removed
+    assert any("Jane Doe" in x for x in removed)
 
 
 def test_clean_skips_its_own_output_folder(
@@ -165,6 +170,19 @@ def test_clean_skips_a_named_file_in_its_output_folder(
     out = capsys.readouterr().out
     assert f"[skipped] {copy}: inside the output folder" in out
     assert sorted(p.name for p in out_dir.iterdir()) == ["a.clean.txt"]
+
+
+@pytest.mark.parametrize("scanned", [".", "sub"])
+def test_clean_refuses_a_folder_inside_its_output_folder(
+        scanned: str, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = tmp_path / scanned
+    folder.mkdir(exist_ok=True)
+    (folder / "a.txt").write_text("x\u200by", encoding="utf-8")
+    assert run([str(folder), "--clean", "-o", str(tmp_path)],
+               monkeypatch) == 2
+    assert "Choose another output folder" in capsys.readouterr().err
+    assert [p.name for p in tmp_path.rglob("*.txt")] == ["a.txt"]
 
 
 def test_output_requires_clean(tmp_path: Path,
@@ -199,3 +217,143 @@ def test_missing_provenance_check_is_partly_checked(
     code = run(["in", "--repo", "empty", *extra], monkeypatch)
     assert code == 1
     assert capsys.readouterr().out.startswith("[partly checked]")
+
+
+@pytest.mark.parametrize("side", [12000, 16000])
+def test_too_large_image_is_an_error(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: int,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    src = tmp_path / "large.png"
+    Image.new("1", (side, side)).save(src)
+    assert run([str(src)], monkeypatch) == 2
+    out = capsys.readouterr().out
+    assert "[error]" in out and "1 failed" in out
+
+
+@pytest.mark.parametrize("options", [[], ["--clean"]])
+def test_image_with_oversized_compressed_text_is_named(
+        tmp_path: Path, options: list[str],
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    info = PngImagePlugin.PngInfo()
+    info.add_text("Comment", "a" * 2_000_000, zip=True)
+    Image.new("L", (8, 8)).save(tmp_path / "bomb.png", pnginfo=info)
+    assert run([str(tmp_path / "bomb.png"), *options], monkeypatch) == 2
+    out = capsys.readouterr().out
+    line = next(x for x in out.splitlines() if "bomb.png" in x)
+    assert line.startswith("[error]")
+    assert "too large" in line
+    assert "unsupported" not in out
+
+
+def test_html_is_reported_as_partly_checked(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "page.html").write_text("<html></html>", encoding="utf-8")
+    assert run([str(tmp_path)], monkeypatch) == 1
+    assert "[partly checked]" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("options", [[], ["--clean"]])
+def test_images_come_with_the_pixel_watermark_limit(
+        tmp_path: Path, options: list[str],
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
+    run([str(tmp_path / "a.txt"), *options], monkeypatch)
+    assert scan.clean_image.LIMIT_NOTE not in capsys.readouterr().out
+    (tmp_path / "a.jpg").write_bytes(jpeg_with_exif())
+    run([str(tmp_path / "a.jpg"), *options], monkeypatch)
+    assert scan.clean_image.LIMIT_NOTE in capsys.readouterr().out
+
+def test_files_that_were_not_checked_are_named(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "IMG_1.HEIC").write_bytes(b"\0\0\0\x18ftypheic" + bytes(40))
+    (tmp_path / "code.py").write_text("print(1)", encoding="utf-8")
+    assert run([str(tmp_path)], monkeypatch) == 1
+    out = capsys.readouterr().out
+    assert "[skipped]" in out and "IMG_1.HEIC" in out
+    assert "code.py" not in out
+
+
+@pytest.mark.parametrize("data", [b"print(1)", b""])
+def test_named_file_that_was_not_checked_is_listed(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch, data: bytes) -> None:
+    (tmp_path / "code.py").write_bytes(data)
+    assert run([str(tmp_path / "code.py")], monkeypatch) == 1
+    assert "[skipped]" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name, data", [
+    ("cut.jpg", jpeg_with_exif()[:300]), ("cut.docx", make_docx()[:900])])
+def test_damaged_file_exits_2(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch, name: str, data: bytes) -> None:
+    (tmp_path / name).write_bytes(data)
+    assert run([str(tmp_path)], monkeypatch) == 2
+    out = capsys.readouterr().out
+    assert next(x for x in out.splitlines()
+                if name in x).startswith("[error]")
+
+
+@pytest.mark.parametrize("options", [[], ["--no-recursive"]])
+def test_unreadable_folder_exits_2(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch, options: list[str]) -> None:
+    denied = tmp_path / "denied"
+    denied.mkdir()
+    root = denied if options else tmp_path
+    real = os.scandir
+
+    def scandir(path: str) -> Any:
+        if str(path) == str(denied):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    assert run([str(root), *options], monkeypatch) == 2
+    out = capsys.readouterr().out
+    assert f"[error] {denied}" in out
+    assert "Permission denied" in out
+
+
+def test_cleaning_notes_are_shown(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    Image.new("I;16", (30, 20), 700).save(tmp_path / "deep.png")
+    run(["deep.png", "--clean", "--format", "jpeg"], monkeypatch)
+    assert "note: reduced 16-bit" in capsys.readouterr().out
+
+
+
+@pytest.mark.parametrize("name, code, said", [
+    ("clip.mp4", 1, "[skipped]"), ("backup.bin", 0, ""),
+    ("photo.jpg", 2, "larger than"), ("notes.txt", 2, "larger than"),
+    ("old.doc", 2, "larger than")])
+def test_large_files_are_skipped_like_small_ones(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch, name: str, code: int,
+        said: str) -> None:
+    monkeypatch.setattr(scan.pipeline, "MAX_UPLOAD", 10)
+    path = tmp_path / name
+    path.write_bytes(bytes(100))
+    monkeypatch.setattr(scan, "ask", lambda worker, action, path, **kw:
+                        scan.classify(path))
+    assert run([str(tmp_path)], monkeypatch) == code
+    assert said in capsys.readouterr().out
+
+
+def test_clean_exits_with_1_when_data_remains(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "a.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg"><!-- by Jane --></svg>')
+    code = run([str(tmp_path / "a.svg"), "--clean", "-o",
+                str(tmp_path / "out")], monkeypatch)
+    assert "[residual data]" in capsys.readouterr().out
+    assert code == 1

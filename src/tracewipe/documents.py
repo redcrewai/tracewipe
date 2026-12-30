@@ -19,7 +19,8 @@ from xml.etree import ElementTree
 from lxml import etree
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
-from pypdf.errors import LimitReachedError, PdfReadError, PyPdfError
+from pypdf.errors import (DependencyError, FileNotDecryptedError,
+                          LimitReachedError, PdfReadError, PyPdfError)
 from pypdf.filters import (ASCII85Decode, ASCIIHexDecode, BrotliDecode,
                            FlateDecode, LZWDecode, RunLengthDecode)
 from pypdf.generic import (ArrayObject, ByteStringObject, DictionaryObject,
@@ -38,6 +39,8 @@ PDF_ERRORS = (PyPdfError, RecursionError, LookupError, TypeError,
               AttributeError, NotImplementedError)
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 ANONYMOUS = {"Author", "A", "", "None"}
+NUMBERED_AUTHOR_RE = re.compile(r"Author \d+")
+THREAD_AUTHOR_RE = re.compile(r"tc=\{[0-9A-F-]{36}\}", re.I)
 
 LINE_BREAKS = {"\u2028", "\u2029", "\u0085"}
 HANGUL_FILLERS = {"\u115f", "\u1160", "\u3164", "\uffa0"}
@@ -55,8 +58,25 @@ CONFUSABLES = {
     "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z",
     "\u0397": "H", "\u0399": "I", "\u039a": "K", "\u039c": "M",
     "\u039d": "N", "\u039f": "O", "\u03a1": "P", "\u03a4": "T",
-    "\u03a7": "X", "\u03a5": "Y", "\u03bf": "o", "\u03bd": "v",
+    "\u03a7": "X", "\u03a5": "Y", "\u03bf": "o",
 }
+VIRAMA = 9
+VISIBLE_FORMAT = {
+    "\u0600", "\u0601", "\u0602", "\u0603", "\u0604", "\u0605", "\u06dd",
+    "\u070f", "\u0890", "\u0891", "\u08e2", "\U000110bd", "\U000110cd"}
+HTML_START_RE = re.compile(
+    r"\s*(?:<\?xml[^>]*>\s*)?(?>(?:<!--(?>.*?-->)\s*)*)"
+    r"<(?:!doctype\s+)?html\b",
+    re.I | re.S)
+HTML_UNCHECKED = ("HTML metadata, comments, scripts and embedded images "
+                  "(only the characters of the file were checked)")
+UNKNOWN_ENCODING = ("Text in an unknown encoding (the copy is unchanged). "
+                    "Save the file as UTF-8 and clean it again")
+TEXT_BOMS = ((codecs.BOM_UTF8, "utf-8"), (codecs.BOM_UTF16_LE, "utf-16-le"),
+             (codecs.BOM_UTF16_BE, "utf-16-be"))
+ISO_2022_RE = re.compile(r"\x1b(?:\$[@AB()]|\(I)")
+CONTROLS_RE = re.compile(r"[\x00-\x1f]")
+BINARY_RE = re.compile(r"[^\t\n\r\x20-\U0010ffff]")
 
 CORE_EMPTY = (
     b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n'
@@ -84,7 +104,15 @@ FOLDER_PATH = ("{http://schemas.microsoft.com/office/spreadsheetml/2010/11/"
 REMOVED_RELS = {"/attachedTemplate": "Attached template",
                 "/mailMergeSource": "Mail merge source",
                 "/mailMergeHeaderSource": "Mail merge source",
-                "/recipientData": "Mail merge recipient list"}
+                "/recipientData": "Mail merge recipient list",
+                "/changesInfo": "Co-authoring history",
+                "/revisionInfo": "Co-authoring history",
+                "/printerSettings": "Printer settings"}
+BIBLIOGRAPHY_ROOTS = {
+    "{http://schemas.openxmlformats.org/officeDocument/2006/bibliography}"
+    "Sources",
+    "{http://purl.oclc.org/ooxml/officeDocument/bibliography}Sources"}
+BIBLIOGRAPHY_ATTRS = {"SelectedStyle", "StyleName", "Version"}
 NS_P = {"http://schemas.openxmlformats.org/presentationml/2006/main",
         "http://purl.oclc.org/ooxml/presentationml/main"}
 MS_WORD = "{http://schemas.microsoft.com/office/word/"
@@ -108,16 +136,32 @@ KNOWN_NS_RE = re.compile(
     r"|schemas\.microsoft\.com|www\.w3\.org|purl\.org/dc)/"
     r"|urn:schemas-microsoft-com:")
 VIEW_NAME_RE = re.compile(r"View \d+")
+WORKBOOK_LINK = "externallinkpath"
+FILE_LINK_RELS = ("/oleObject", "/package")
+LINK_FIELD_RE = re.compile(r"\s*LINK\s", re.I)
+PROPERTY_BINDING_RE = re.compile(
+    r"/metadata/core-properties|/extended-?properties"
+    r"|6C3C8BC8-F283-45AE-878A-BAB7291924A1"
+    r"|6668398D-A668-4E3E-A5EB-62B293D839F1", re.I)
 REPORTED_LINKS = {"Relationship", "connection", "dbPr", "fldSimple"}
-REMOVED_WORD = {"rsids", "attachedTemplate", "docVars", "mailMerge"}
+REMOVED_WORD = {"rsids", "rsid", "attachedTemplate", "docVars",
+                "mailMerge", "printerSettings"}
 PIVOT_ATTRS = {"refreshedBy", "refreshedDate", "refreshedDateIso"}
 DESCRIBED_ELEMENTS = {"docPr", "cNvPr", "shape", "imagedata", "rect",
                       "roundrect", "oval", "line", "polyline", "curve",
                       "arc", "image", "group"}
 DESCRIPTION_ATTRS = {"descr", "title", "name", "alt"}
 LOCAL_PATH = (r"(?:(?<![a-z])file:[\\/]|(?<![a-z])[a-z]:[\\/]"
-              r"|\\\\[^\\\s]|(?<![\w.:/])/(?:users|home|volumes)/)")
+              r"|\\\\[^\\\s]|(?<![\w.:/])/(?:[a-z]/)?(?:users|home|volumes)/)")
 LOCAL_PATH_RE = re.compile(LOCAL_PATH, re.I)
+WEB_TARGET_RE = re.compile(r"[a-z][a-z0-9+.-]+:|#|www\.|$", re.I)
+FORMULA_ELEMENTS = {"f", "v", "definedName", "FmlaMacro", "FmlaLink",
+                    "FmlaRange", "FmlaPict", "FmlaGroup", "FmlaTxbx"}
+FORMULA_NS = NS_SS | {"urn:schemas-microsoft-com:office:excel"}
+CHART_NS_RE = re.compile(r".*/drawingml/(?:2006/)?chart")
+PIVOT_DATA = ("Stored pivot table data (retained; can hold source rows that "
+              "are no longer visible)")
+FILE_ACTIONS = {"/Launch", "/GoToR"}
 PATH_IN_TEXT_RE = re.compile(LOCAL_PATH + r"(?:.*\.\w{1,5}\b|.*)", re.I)
 THUMBNAIL_REL = "/metadata/thumbnail"
 THUMBNAIL_PREFIX = "docprops/thumbnail."
@@ -133,6 +177,30 @@ TYPE_ROLES = {
     "application/vnd.openxmlformats-officedocument.custom-properties+xml":
         "custom",
 }
+OOXML = "application/vnd.openxmlformats-officedocument."
+MS_OFFICE = "application/vnd.ms-"
+OFFICE_MAIN_TYPES = {
+    f"{prefix}.main+xml".lower(): extension for prefix, extension in (
+        (f"{OOXML}wordprocessingml.document", ".docx"),
+        (f"{OOXML}wordprocessingml.template", ".dotx"),
+        (f"{MS_OFFICE}word.document.macroEnabled", ".docm"),
+        (f"{MS_OFFICE}word.template.macroEnabledTemplate", ".dotm"),
+        (f"{OOXML}spreadsheetml.sheet", ".xlsx"),
+        (f"{OOXML}spreadsheetml.template", ".xltx"),
+        (f"{MS_OFFICE}excel.sheet.macroEnabled", ".xlsm"),
+        (f"{MS_OFFICE}excel.template.macroEnabled", ".xltm"),
+        (f"{MS_OFFICE}excel.addin.macroEnabled", ".xlam"),
+        (f"{OOXML}presentationml.presentation", ".pptx"),
+        (f"{OOXML}presentationml.template", ".potx"),
+        (f"{OOXML}presentationml.slideshow", ".ppsx"),
+        (f"{MS_OFFICE}powerpoint.presentation.macroEnabled", ".pptm"),
+        (f"{MS_OFFICE}powerpoint.template.macroEnabled", ".potm"),
+        (f"{MS_OFFICE}powerpoint.slideshow.macroEnabled", ".ppsm"),
+        (f"{MS_OFFICE}powerpoint.addin.macroEnabled", ".ppam"))}
+OFFICE_FAMILIES = {
+    "Word document": (".docx", (".doc", ".dot")),
+    "Excel workbook": (".xlsx", (".xls", ".xlt", ".xla")),
+    "PowerPoint presentation": (".pptx", (".ppt", ".pot", ".pps", ".ppa"))}
 REBUILD_FAILED = "could not rebuild embedded image"
 LABEL_PREFIX = "MSIP_Label_"
 LABEL_PART = "docmetadata/labelinfo.xml"
@@ -141,15 +209,21 @@ SIGNATURE_NOTE = ("digital signatures were removed, so the cleaned "
                   "copy is not signed")
 PARSE_FAILED = "could not parse"
 APP_FIELDS = {"Company", "Manager", "Template", "TotalTime", "Application",
-              "AppVersion", "HyperlinkBase"}
+              "AppVersion", "HyperlinkBase", "HeadingPairs",
+              "TitlesOfParts"}
+APP_IDENTITIES = {"Company", "Manager", "Template", "HyperlinkBase"}
+DEFAULT_TEMPLATES = {"normal", "normal.dot", "normal.dotm"}
+CORE_TECHNICAL = {"language", "revision", "version", "contentStatus",
+                  "created", "modified", "lastPrinted"}
+TEXT_VARIANTS = {"lpwstr", "lpstr", "bstr"}
 APP_STATISTICS = {"Pages", "Words", "Characters", "PresentationFormat",
                   "Lines", "Paragraphs", "Slides", "Notes", "HiddenSlides",
-                  "MMClips", "ScaleCrop", "HeadingPairs", "TitlesOfParts",
-                  "LinksUpToDate", "CharactersWithSpaces", "SharedDoc",
-                  "HLinks", "HyperlinksChanged", "DigSig", "DocSecurity"}
+                  "MMClips", "ScaleCrop", "LinksUpToDate",
+                  "CharactersWithSpaces", "SharedDoc",
+                  "HyperlinksChanged", "DigSig", "DocSecurity"}
 IDENTITY_ATTRS = {"author": "Author", "initials": "A", "userId": "",
                   "providerId": "None", "userName": "Author"}
-PERSON_ELEMENTS = {"person", "author", "cmAuthor", "userInfo"}
+PERSON_ELEMENTS = {"person", "author", "cmAuthor", "userInfo", "chgData"}
 IDENTITY_LABELS = {"author": "Comment or revision author",
                    "name": "Comment or revision author",
                    "displayName": "Comment or revision author",
@@ -186,6 +260,7 @@ CATALOG_KEYS = {
     "/OutputIntents", "/PieceInfo", "/OCProperties", "/Perms", "/Legal",
     "/Requirements", "/Collection", "/NeedsRendering", "/DSS", "/AF",
     "/DPartRoot"}
+DEFAULT_COLORS = {"/DefaultGray", "/DefaultRGB", "/DefaultCMYK"}
 PAGE_KEYS = {
     "/Type", "/Parent", "/LastModified", "/Resources", "/MediaBox",
     "/CropBox", "/BleedBox", "/TrimBox", "/ArtBox", "/BoxColorInfo",
@@ -208,6 +283,12 @@ LATE_COMMENT_RE = re.compile(
 PRIVATE_KEYS = ("/PieceInfo", "/LastModified", "/Metadata", "/SpiderInfo",
                 "/CreatorInfo")
 CONTENT_KEYS = {"/Contents", "/RC"}
+INLINE_IMAGE_RE = re.compile(
+    rb"(?<![^\s\x00()<>\[\]{}])BI(?=[\s\x00/])"
+    rb"|/DCT(?:Decode)?(?=[\s\x00/\]>])"
+    rb"|(?<=[\s\x00\]>])ID(?=[\s\x00])|[\x01-\x08]")
+MAX_INLINE_GAP = 500
+CUSTOM_KEY_RE = re.compile(r"/[A-Za-z][A-Za-z0-9]*[_:.].+")
 TRAILER_ROOTS = ("/Root", "/Info", "/Encrypt")
 SIG_TYPES = {"/Sig", "/DocTimeStamp"}
 SIG_KEYS = {"/Name", "/Reason", "/Location", "/ContactInfo"}
@@ -246,7 +327,8 @@ def _is_joined_letter(ch: str) -> bool:
 
 
 def _skipped_ahead(ch: str) -> bool:
-    if ch in "\t\n\r" or ch in LINE_BREAKS or ch in ("\u200c", "\u200d"):
+    if (ch in "\t\n\r" or ch in LINE_BREAKS or ch in ("\u200c", "\u200d")
+            or ch in VISIBLE_FORMAT):
         return False
     return (unicodedata.category(ch) in ("Cf", "Cc") or _is_vs(ch)
             or ch in HANGUL_FILLERS or ord(ch) == 0x034F)
@@ -265,6 +347,8 @@ def _next_kept(text: str) -> list[str]:
 def _keeps_joiner(ch: str, prev: str, nxt: str) -> bool:
     if prev and nxt and (prev == "\ufe0f" or _is_emoji(prev)):
         return ch == "\u200d" and _is_emoji(nxt)
+    if ch == "\u200d" and prev and unicodedata.combining(prev) == VIRAMA:
+        return True
     return _is_joined_letter(prev) and _is_joined_letter(nxt)
 
 
@@ -273,7 +357,7 @@ def _classify(ch: str, prev: str, nxt: str,
     cp = ord(ch)
     if homoglyph:
         return "replaced", CONFUSABLES[ch]
-    if ch in "\t\n\r":
+    if ch in "\t\n\r" or ch in VISIBLE_FORMAT:
         return "keep", ch
     if ch in LINE_BREAKS:
         return "replaced", "\n"
@@ -303,11 +387,18 @@ def _homoglyph_positions(text: str) -> set[int]:
     hits: set[int] = set()
     for m in re.finditer(r"[^\W\d_]+", text):
         word = m.group(0)
-        if not any(c.isascii() for c in word):
+        if not any(c.isascii() for c in word) or any(
+                c not in CONFUSABLES and unicodedata.name(c, "").startswith(
+                    ("CYRILLIC", "GREEK")) for c in word):
             continue
         hits.update(m.start() + i for i, c in enumerate(word)
                     if c in CONFUSABLES)
     return hits
+
+
+SUBDIVISION_FLAGS = {
+    "\U0001F3F4" + "".join(chr(0xE0000 + ord(c)) for c in name)
+    + "\U000E007F" for name in ("gbeng", "gbsct", "gbwls")}
 
 
 def _char_name(ch: str) -> str:
@@ -325,14 +416,12 @@ def _scan(text: str, homoglyphs: set[int]
     while i < n:
         ch = text[i]
         if ch == "\U0001F3F4":
-            j = i + 1
-            while j < n and 0xE0020 <= ord(text[j]) <= 0xE007E:
-                j += 1
-            if j < n and text[j] == "\U000E007F" and 2 <= j - i - 1 <= 6:
-                out.append(text[i:j + 1])
-                origin.extend(range(i, j + 1))
-                buf.append(text[i:j + 1])
-                i = j + 1
+            flag = text[i:i + 7]
+            if flag in SUBDIVISION_FLAGS:
+                out.append(flag)
+                origin.extend(range(i, i + 7))
+                buf.append(flag)
+                i += 7
                 continue
         prev = out[-1][-1] if out and out[-1] else ""
         action, repl = _classify(ch, prev, ahead[i], i in homoglyphs)
@@ -378,6 +467,12 @@ def text_findings(segments: list[dict[str, str]]) -> list[str]:
     return lines
 
 
+def unchecked_markup(text: str, suffix: str) -> list[str]:
+    if suffix in (".html", ".htm") or HTML_START_RE.match(text):
+        return [HTML_UNCHECKED]
+    return []
+
+
 @dataclass
 class Inspection:
     findings: list[str] = field(default_factory=list)
@@ -392,17 +487,27 @@ class ContentScan:
         field(default_factory=dict))
     retained: list[bytes] = field(default_factory=list)
     unread: int = 0
+    inline_jpegs: int = 0
 
 
-def decode_text(data: bytes) -> tuple[str, str]:
-    if data.startswith(codecs.BOM_UTF8):
-        return data[3:].decode("utf-8", "replace"), "UTF-8 with BOM"
-    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return data.decode("utf-16", "replace"), "UTF-16"
+def _is_other_encoding(text: str) -> bool:
+    halves = [half for half in (text[::2], text[1::2]) if half]
+    return (ISO_2022_RE.search(text) is not None
+            or (BINARY_RE.search(text) is not None
+                and any(2 * len(CONTROLS_RE.findall(half)) >= len(half)
+                        for half in halves)))
+
+
+def decode_text(data: bytes) -> tuple[str | None, bytes, str]:
+    bom, codec = next((known for known in TEXT_BOMS
+                       if data.startswith(known[0])), (b"", "utf-8"))
     try:
-        return data.decode("utf-8"), "UTF-8"
+        text = data[len(bom):].decode(codec)
     except UnicodeDecodeError:
-        return data.decode("cp1252", "replace"), "Windows-1252"
+        return None, bom, codec
+    if not bom and _is_other_encoding(text):
+        return None, bom, codec
+    return text, bom, codec
 
 
 def _split(tag: str) -> tuple[str | None, str]:
@@ -494,6 +599,15 @@ def office_label(data: bytes) -> str:
     return "Office document"
 
 
+@_reported_as("damaged Office file", OFFICE_ERRORS)
+def office_extension(data: bytes, label: str, suffix: str) -> str:
+    for ctype in _content_types(_open_office(data)).values():
+        if ctype in OFFICE_MAIN_TYPES:
+            return OFFICE_MAIN_TYPES[ctype]
+    default, family = OFFICE_FAMILIES.get(label, (suffix or ".docx", ""))
+    return suffix if family and suffix.startswith(family) else default
+
+
 def _rel_target(target: str) -> str:
     return posixpath.normpath(_part_name(target).lstrip("/"))
 
@@ -560,7 +674,7 @@ def _part_kind(name: str, role: str | None, ctype: str,
         return "image"
     if suffix in OTHER_MEDIA_EXT or ctype.startswith("image/"):
         return "other-image"
-    if (lower.endswith((".xml", ".rels")) or ctype in XML_TYPES
+    if (lower.endswith((".xml", ".rels", ".vml")) or ctype in XML_TYPES
             or ctype.endswith("+xml")):
         return "xml"
     if "/embeddings/" in lower:
@@ -618,6 +732,23 @@ def _is_custom_data(name: str, kind: str, linked: set[str]) -> bool:
     lower = _part_name(name)
     return kind == "xml" and (lower in linked or (
         lower.startswith("customxml/item") and "props" not in lower))
+
+
+def _is_empty_bibliography(data: bytes) -> bool:
+    try:
+        root = _xml_tree(data)[0].getroot()
+    except etree.XMLSyntaxError:
+        return False
+    return (root.tag in BIBLIOGRAPHY_ROOTS and len(root) == 0
+            and not (root.text or "").strip()
+            and root.getprevious() is None and root.getnext() is None
+            and set(root.attrib) <= BIBLIOGRAPHY_ATTRS
+            and not any(map(LOCAL_PATH_RE.search, root.attrib.values())))
+
+
+def _printer_parts(zf: zipfile.ZipFile) -> set[str]:
+    return {part for part in _linked_parts(zf, "/printerSettings")
+            if part.endswith(".bin") and "vbaproject" not in part}
 
 
 def _is_pivot_attr(ns: str | None, local: str, attr: str) -> bool:
@@ -689,12 +820,31 @@ def _inspect_links(el: ElementTree.Element, ns: str | None, local: str,
     link = ""
     if label:
         result.findings.append(f"{label}: {target}")
-        result.values.add(target)
+        if target.lower() not in DEFAULT_TEMPLATES:
+            result.values.add(target)
     elif el.tag == f"{{{NS_RELS}}}Relationship" and _is_local(target):
         link = target
+    elif (el.tag == f"{{{NS_RELS}}}Relationship"
+            and WORKBOOK_LINK in el.get("Type", "").lower()):
+        result.findings.append(f"Link to another workbook: {target} "
+                               f"(retained; can hold values copied from it)")
+    elif (el.tag == f"{{{NS_RELS}}}Relationship"
+            and el.get("TargetMode") == "External"
+            and not WEB_TARGET_RE.match(target)):
+        link = target
+    elif (el.tag == f"{{{NS_RELS}}}Relationship"
+            and el.get("TargetMode") == "External"
+            and el.get("Type", "").endswith(FILE_LINK_RELS)):
+        result.findings.append(f"Link to another file: {target} "
+                               f"(retained; can hold values copied from it)")
     elif local in ("instrText", "fldSimple") and ns in NS_W:
         code = el.get(f"{{{ns}}}instr") or el.text or ""
-        link = _short(code) if LOCAL_PATH_RE.search(code) else ""
+        if LOCAL_PATH_RE.search(code):
+            link = _short(code)
+        elif LINK_FIELD_RE.match(code):
+            result.findings.append(
+                f"Link to another file: {_short(code)} (retained; can hold "
+                f"values copied from it)")
     elif local == "connection" and ns in NS_SS:
         path = el.get("sourceFile") or el.get("odcFile")
         name = el.get("name") or el.get("id", "")
@@ -738,18 +888,19 @@ def _inspect_props(role: str, root: ElementTree.Element,
                    result: Inspection) -> None:
     for child in root:
         _, local = _split(child.tag)
-        value = " ".join("".join(child.itertext()).split())
+        value = " ".join(" ".join(child.itertext()).split())
         if role == "core" and value:
             result.findings.append(f"Document property {local}: "
                                    f"{value[:120]}")
-            result.values.add(value)
-        elif role == "app" and local in APP_FIELDS and value:
+            if local not in CORE_TECHNICAL:
+                result.values.add(value)
+        elif (role == "app" and local not in APP_STATISTICS
+                and local != "HeadingPairs" and value):
             result.findings.append(f"Application property {local}: "
                                    f"{value[:120]}")
-            result.values.add(value)
-        elif role == "app" and local not in APP_STATISTICS and value:
-            result.findings.append(f"Application property {local}: "
-                                   f"{value[:120]}")
+            if (local in APP_IDENTITIES
+                    and value.lower() not in DEFAULT_TEMPLATES):
+                result.values.add(value)
         elif role == "custom":
             name = child.get("name", "")
             if name.startswith(LABEL_PREFIX):
@@ -757,7 +908,20 @@ def _inspect_props(role: str, root: ElementTree.Element,
                                        f"(retained)")
                 continue
             result.findings.append(f"Custom property: {name}")
-            result.values |= {v for v in (name, value) if v}
+            if name != "ContentTypeId" and any(
+                    _split(el.tag)[1] in TEXT_VARIANTS for el in child):
+                result.values.add(value)
+
+
+def _shown_path(paragraph: ElementTree.Element, ns: str) -> str:
+    fields = "".join((el.text or "") + el.get(f"{{{ns}}}instr", "")
+                     for el in paragraph.iter()
+                     if el.tag in (f"{{{ns}}}instrText",
+                                   f"{{{ns}}}fldSimple"))
+    if "FILENAME" not in fields.upper():
+        return ""
+    text = "".join(el.text or "" for el in paragraph.iter(f"{{{ns}}}t"))
+    return _short(text) if LOCAL_PATH_RE.search(text) else ""
 
 
 def _inspect_xml(name: str, part: bytes, role: str, result: Inspection,
@@ -776,6 +940,7 @@ def _inspect_xml(name: str, part: bytes, role: str, result: Inspection,
         _inspect_props(role, root, result)
         return
     controls: list[str] = []
+    paths: set[str] = set()
     unknown: set[str] = set()
     for el in root.iter():
         if not isinstance(el.tag, str):
@@ -786,11 +951,22 @@ def _inspect_xml(name: str, part: bytes, role: str, result: Inspection,
         _inspect_settings(el, ns, local, result)
         if ns is not None and _is_unknown(ns):
             unknown.add(local)
+        if (local in FORMULA_ELEMENTS and LOCAL_PATH_RE.search(text)
+                and (ns in FORMULA_NS or CHART_NS_RE.fullmatch(ns or ""))):
+            paths.add(_short(text))
+        if (local == "p" and ns in NS_W
+                and (shown_path := _shown_path(el, ns))):
+            paths.add(shown_path)
+        if (local in ("pivotCacheRecords", "sharedItems") and ns in NS_SS
+                and len(el) and PIVOT_DATA not in result.findings):
+            result.findings.append(PIVOT_DATA)
         if local in ("alias", "tag") and ns in NS_W:
             controls.append(_short(el.get(f"{{{ns}}}val", "")))
-        if local == "rsids" and ns in NS_W:
+        if local in ("rsids", "rsid") and ns in NS_W:
             counts["rsid"] += 1
-        if local == "author" and ns in NS_SS and text not in ANONYMOUS:
+        if (local == "author" and ns in NS_SS and text not in ANONYMOUS
+                and not NUMBERED_AUTHOR_RE.fullmatch(text)
+                and not THREAD_AUTHOR_RE.fullmatch(text)):
             people.add((IDENTITY_LABELS["author"], text))
         for key, value in el.attrib.items():
             ans, alocal = _split(key)
@@ -825,6 +1001,9 @@ def _inspect_xml(name: str, part: bytes, role: str, result: Inspection,
                 elif local not in REPORTED_LINKS:
                     result.findings.append(f"File path in {name}: "
                                            f"{_short(value)} (retained)")
+    if paths:
+        result.findings.append(f"File path in {name}: "
+                               f"{_listing(sorted(paths))} (retained)")
     if controls:
         result.findings.append(f"Content control names in {name}: "
                                f"{_listing(controls)} (retained)")
@@ -873,6 +1052,7 @@ def inspect_office(data: bytes) -> Inspection:
     thumbnails = _thumbnails(zf, ctypes)
     recipients = _recipient_lists(zf)
     connected = _linked_parts(zf, "")
+    printers = _printer_parts(zf)
     result = Inspection()
     counts: Counter[str] = Counter()
     people: set[tuple[str, str]] = set()
@@ -890,6 +1070,8 @@ def inspect_office(data: bytes) -> Inspection:
             continue
         if lower in recipients:
             result.findings.append(f"Mail merge recipient list {name}")
+            continue
+        if lower in printers:
             continue
         if (lower not in connected and lower != "[content_types].xml"
                 and not lower.endswith(".rels")):
@@ -924,7 +1106,7 @@ def inspect_office(data: bytes) -> Inspection:
             result.findings.append(f"Printer settings part {name} "
                                    f"(retained; may hold printer or user "
                                    f"names)")
-        if custom_data:
+        if custom_data and not _is_empty_bibliography(part):
             result.findings.append(f"Custom XML data part {name} "
                                    f"(retained)")
     if counts["rsid"]:
@@ -965,7 +1147,7 @@ def rebuild_image_bytes(data: bytes) -> bytes:
         return dst.read_bytes()
 
 
-def lossless_jpeg(data: bytes) -> bytes | None:
+def lossless_jpeg(data: bytes, rotated: bool = False) -> bytes | None:
     stripped = containers.strip_jpeg(data)
     if stripped is None:
         return None
@@ -976,7 +1158,7 @@ def lossless_jpeg(data: bytes) -> bytes | None:
     except (OSError, ValueError, SyntaxError, EOFError,
             Image.DecompressionBombError):
         return None
-    return stripped if orientation in (0, 1) else None
+    return stripped if rotated or orientation in (0, 1) else None
 
 
 def _xml_tree(data: bytes) -> tuple[etree._ElementTree, bool]:
@@ -990,9 +1172,16 @@ def _xml_tree(data: bytes) -> tuple[etree._ElementTree, bool]:
     return tree, True
 
 
+def _shows_property(el: etree._Element) -> bool:
+    return any(PROPERTY_BINDING_RE.search(value)
+               for key, value in el.attrib.items()
+               if _split(key)[1] in ("prefixMappings", "storeItemID"))
+
+
 def _is_removable(el: etree._Element, role: str) -> bool:
     ns, local = _split(el.tag)
     return ((local in REMOVED_WORD and ns in NS_W)
+            or (local == "dataBinding" and _shows_property(el))
             or (role == "app" and (local in APP_FIELDS or (
                 local not in APP_STATISTICS
                 and el.getparent() is el.getroottree().getroot())))
@@ -1025,12 +1214,25 @@ def _remove(el: etree._Element) -> None:
         wrapper.getparent().remove(wrapper)
 
 
+def _clean_note_prefix(note: etree._Element, tag: str,
+                       authors: list[str]) -> bool:
+    first = next(note.iter(tag), None)
+    text = "" if first is None else first.text or ""
+    name = next((a for a in authors if a not in ANONYMOUS
+                 and text.startswith(f"{a}:")), None)
+    if name is None:
+        return False
+    first.text = "Author" + text[len(name):]
+    return True
+
+
 def _clean_xml(data: bytes, role: str) -> bytes:
     tree, changed = _xml_tree(data)
     root = tree.getroot()
     changed |= _strip_notes(root)
     drop = []
-    views = 0
+    authors: list[str] = []
+    views = people = 0
     for el in root.iter():
         if not isinstance(el.tag, str):
             continue
@@ -1038,10 +1240,15 @@ def _clean_xml(data: bytes, role: str) -> bytes:
         if el is not root and _is_removable(el, role):
             drop.append(el)
             continue
-        if (local == "author" and ns in NS_SS and len(el) == 0
-                and (el.text or "").strip() not in ANONYMOUS):
-            el.text = "Author"
-            changed = True
+        if local == "author" and ns in NS_SS and len(el) == 0:
+            authors.append((el.text or "").strip())
+            if authors[-1] and not THREAD_AUTHOR_RE.fullmatch(authors[-1]):
+                people += 1
+                new = "Author" if people == 1 else f"Author {people}"
+                changed |= el.text != new
+                el.text = new
+        if local == "comment" and ns in NS_SS:
+            changed |= _clean_note_prefix(el, f"{{{ns}}}t", authors)
         if _is_view(ns, local):
             views += 1
             changed |= el.get("name") != f"View {views}"
@@ -1061,6 +1268,8 @@ def _clean_xml(data: bytes, role: str) -> bytes:
                     or (alocal == "date" and ans in NS_W)
                     or alocal == "dateUtc"
                     or _is_pivot_attr(ns, local, alocal)
+                    or (local == "pageSetup" and alocal == "id"
+                        and ns in NS_SS)
                     or _user_label(ns, local, alocal)
                     or _removed_value(ns, local, alocal)):
                 del el.attrib[key]
@@ -1130,7 +1339,7 @@ def _clean_part(name: str, kind: str, data: bytes, linked: set[str],
             notes.append(f"{PARSE_FAILED} {name}: {e}")
             return data
     if kind == "image":
-        stripped = lossless_jpeg(data)
+        stripped = lossless_jpeg(data, rotated=True)
         if stripped is not None:
             return stripped
         try:
@@ -1147,7 +1356,9 @@ def clean_office(data: bytes) -> tuple[bytes, list[str]]:
     roles = _package_roles(zf)
     ctypes = _content_types(zf)
     linked = _linked_parts(zf, "/customXml")
-    dropped = _thumbnails(zf, ctypes) | _recipient_lists(zf)
+    dropped = (_thumbnails(zf, ctypes) | _recipient_lists(zf)
+               | _linked_parts(zf, "/changesInfo")
+               | _linked_parts(zf, "/revisionInfo") | _printer_parts(zf))
     notes: list[str] = []
     signed = False
     out = io.BytesIO()
@@ -1208,6 +1419,11 @@ def office_value_residuals(data: bytes, values: set[str]) -> list[str]:
             if kind != "xml":
                 hay |= {(el.text or "").strip() for el in root.iter()}
             hits = targets & hay
+            ns, local = _split(root.tag)
+            if local == "comments" and ns in NS_SS:
+                notes = "\n".join("".join(el.itertext())
+                                  for el in root.iter(f"{{{ns}}}text"))
+                hits |= {v for v in targets if v in notes}
         else:
             hits = {v for v in targets if v.encode("utf-8") in part
                     or v.encode("utf-16-le") in part}
@@ -1270,10 +1486,15 @@ def _pdf_reader(data: bytes) -> PdfReader:
         reader = PdfReader(io.BytesIO(data))
         encrypted = reader.is_encrypted
         _ = len(reader.pages)
+    except FileNotDecryptedError as e:
+        raise ValueError("password-protected PDFs are not supported") from e
+    except DependencyError as e:
+        raise ValueError("encrypted PDFs are not supported") from e
     except (PdfReadError, ValueError, KeyError, TypeError) as e:
         raise ValueError(f"damaged or unsupported PDF: {e}") from e
     if encrypted:
-        raise ValueError("password-protected PDFs are not supported")
+        raise ValueError("PDFs with restrictions, for example on printing "
+                         "or copying, are not supported")
     return reader
 
 
@@ -1292,7 +1513,8 @@ def _pdf_objects(reader: PdfReader
             yield (idnum, gen), obj
 
 
-def _walk(root: Any) -> Iterator[DictionaryObject]:
+def _walk(root: Any, skip: tuple[str, ...] = ()
+          ) -> Iterator[DictionaryObject]:
     seen: set[tuple[int, int]] = set()
     stack = [root]
     while stack:
@@ -1305,7 +1527,7 @@ def _walk(root: Any) -> Iterator[DictionaryObject]:
             obj = obj.get_object()
         if isinstance(obj, DictionaryObject):
             yield obj
-            stack.extend(obj.values())
+            stack.extend(v for k, v in obj.items() if k not in skip)
         elif isinstance(obj, ArrayObject):
             stack.extend(obj)
 
@@ -1404,6 +1626,15 @@ def _is_markup_annot(obj: DictionaryObject) -> bool:
     if subtype is None:
         return _value(obj, "/Type") == "/Annot"
     return _is_annot(obj) and subtype not in NON_MARKUP_ANNOTS
+
+
+def _review_state(obj: DictionaryObject) -> str | None:
+    return str(_value(obj, "/State", "")) if "/StateModel" in obj else None
+
+
+def _tree_pages(pdf: PdfReader | PdfWriter) -> set[int]:
+    return {page.indirect_reference.idnum for page in pdf.pages
+            if page.indirect_reference is not None}
 
 
 def _is_info_dict(obj: DictionaryObject) -> bool:
@@ -1519,6 +1750,16 @@ def _inspect_pdf_object(ref: tuple[int, int], obj: Any, result: Inspection,
         if author and author not in ANONYMOUS:
             result.values.add(author)
             counts[f"author:{author}"] += 1
+    state = _review_state(obj)
+    if state is not None and ("/RC" in obj or str(
+            _value(obj, "/Contents", state)) != state):
+        result.findings.append(f"Review status text: "
+                               f"{_short(str(_value(obj, '/Contents', '')))}")
+    if _value(obj, "/AFRelationship") == "/C2PA_Manifest":
+        result.findings.append("C2PA manifest (retained)")
+    if target := _file_target(obj):
+        result.findings.append(f"Link to a local file: {_short(target)} "
+                               f"(retained)")
     if _is_annot(obj):
         counts["annotation dates"] += sum(k in obj for k in ANNOT_DATES)
         counts["annotation ID"] += "/NM" in obj
@@ -1536,6 +1777,19 @@ def _inspect_pdf_object(ref: tuple[int, int], obj: Any, result: Inspection,
         elif found:
             result.findings.append(f"Embedded JPEG (object {idnum}): "
                                    f"{_listing(found)}")
+
+
+def _file_target(obj: DictionaryObject) -> str:
+    if _value(obj, "/S") not in FILE_ACTIONS:
+        return ""
+    target = _value(obj, "/F")
+    if target is None:
+        target = _value(obj, "/Win")
+    if isinstance(target, DictionaryObject):
+        target = _value(target, "/UF") or _value(target, "/F")
+    text = str(target or "")
+    return "" if WEB_TARGET_RE.match(text) or LOCAL_PATH_RE.search(
+        text) else text
 
 
 def _layer_usage(obj: DictionaryObject) -> DictionaryObject:
@@ -1619,18 +1873,38 @@ def _late_comments(data: bytes) -> list[bytes]:
             if m[2] is not None]
 
 
+def _count_inline_jpegs(data: bytes) -> int:
+    found = 0
+    begin = jpeg = -sys.maxsize
+    for token in INLINE_IMAGE_RE.finditer(data):
+        if token[0] == b"BI":
+            begin = token.end()
+        elif token[0].startswith(b"/"):
+            if token.start() - begin <= MAX_INLINE_GAP:
+                jpeg = token.end()
+        elif token[0] != b"ID":
+            begin = jpeg = -sys.maxsize
+        elif token.start() - jpeg <= MAX_INLINE_GAP:
+            found += 1
+            begin = jpeg = -sys.maxsize
+    return found
+
+
 def _scan_content(root: DictionaryObject) -> ContentScan:
     result = ContentScan()
     skipped: set[int] = set()
     for streams in _content_groups(root):
         parts = _group_data(streams)
-        found = None if parts is None else _find_comments(b"\n".join(parts))
+        data = None if parts is None else b"\n".join(parts)
+        found = None if data is None else _find_comments(data)
         if found is None:
             result.unread += 1
             skipped.update(map(id, streams))
             result.streams += streams
             continue
         result.retained += _late_comments(found[1])
+        if b"/DCT" in data:
+            result.inline_jpegs += _count_inline_jpegs(data)
         spans = iter([*found[0], (sys.maxsize, sys.maxsize)])
         begin, end = next(spans)
         start = 0
@@ -1664,6 +1938,9 @@ def _inspect_content(root: DictionaryObject, result: Inspection) -> None:
         result.findings.append(f"{_count(len(retained), 'comment')} in page "
                                f"content that may be picture or text data: "
                                f"{_listing(retained)} (retained)")
+    if scan.inline_jpegs:
+        result.unchecked.append(f"{_count(scan.inline_jpegs, 'JPEG image')} "
+                                f"inside page code (not inspected)")
     if scan.unread:
         result.unchecked.append(f"{_count(scan.unread, 'page content item')} "
                                 f"could not be decoded or parsed")
@@ -1687,12 +1964,23 @@ def _clean_content(root: DictionaryObject) -> None:
 
 def _inspect_custom_keys(root: DictionaryObject, result: Inspection) -> None:
     result.findings += [f"Custom data {key} on the document (retained)"
-                        for key in root if key not in CATALOG_KEYS]
+                        for key in root if key not in CATALOG_KEYS
+                        and not (key in DEFAULT_COLORS and isinstance(
+                            _value(root, key), ArrayObject))]
     pages = Counter(key for obj in _walk(root)
                     if _value(obj, "/Type") == "/Page"
                     for key in obj if key not in PAGE_KEYS)
     result.findings += [f"Custom data {key} on {_count(n, 'page')} (retained)"
                         for key, n in sorted(pages.items())]
+    for obj in _walk(root, PRIVATE_KEYS):
+        if obj is root or _value(obj, "/Type") == "/Page":
+            continue
+        for key, raw in obj.items():
+            value = _resolved(raw)
+            if (isinstance(value, (TextStringObject, ByteStringObject))
+                    and CUSTOM_KEY_RE.fullmatch(key)):
+                result.findings.append(f"Custom data {key}: "
+                                       f"{_short(str(value))} (retained)")
 
 
 def _has_attachments(root: DictionaryObject) -> bool:
@@ -1722,7 +2010,8 @@ def inspect_pdf(data: bytes) -> Inspection:
         result.findings += [
             f"File path in object {ref[0]}: {_short(s)} (retained)"
             for s in _pdf_text(obj) if isinstance(s, TextStringObject)
-            and s.isprintable() and LOCAL_PATH_RE.search(s)]
+            and " ".join(s.split()).isprintable()
+            and LOCAL_PATH_RE.search(s)]
     info = reader.trailer["/Info"] if "/Info" in reader.trailer else None
     if isinstance(info, DictionaryObject):
         keys = set(info.keys())
@@ -1735,6 +2024,14 @@ def inspect_pdf(data: bytes) -> Inspection:
     roots =[reader.trailer.raw_get(key) for key in TRAILER_ROOTS
              if key in reader.trailer]
     reachable = _reachable(roots)
+    pages = _tree_pages(reader)
+    deleted = sum(ref in reachable and ref[0] not in pages
+                  and isinstance(obj, DictionaryObject)
+                  and _value(obj, "/Type") == "/Page"
+                  for ref, obj in objects)
+    if deleted:
+        result.findings.append(f"{_count(deleted, 'deleted page')} still "
+                               f"stored in the file")
     orphans = [ref[0] for ref, obj in objects
                if ref not in reachable and not _is_structural(obj)]
     if orphans:
@@ -1792,17 +2089,34 @@ def clean_pdf(data: bytes) -> tuple[bytes, list[str]]:
     root = writer.root_object
     removed = [root.pop(key, None) for key in SIG_ROOT_KEYS]
     signed = any(item is not None for item in removed)
+    pages = _tree_pages(writer)
+    for index, obj in enumerate(writer._objects):
+        if (isinstance(obj, DictionaryObject) and index + 1 not in pages
+                and _value(obj, "/Type") == "/Page"):
+            obj.clear()
     for obj in _walk(root):
         if _value(obj, "/FT") == "/Sig" and "/V" in obj:
             obj.pop("/V")
+            for part in (obj, *_value(obj, "/Kids", ())):
+                _resolved(part).pop("/AP", None)
             signed = True
         for key in PRIVATE_KEYS:
             obj.pop(key, None)
+        if _is_info_dict(obj):
+            for key in INFO_KEYS & set(obj.keys()):
+                if isinstance(_value(obj, key),
+                              (TextStringObject, ByteStringObject)):
+                    obj.pop(key)
+            obj.pop("/MetaData", None)
         if _value(obj, "/Type") == "/Page":
             obj.pop("/Thumb", None)
         _layer_usage(obj).pop("/User", None)
         if _is_markup_annot(obj) and "/T" in obj:
             obj[NameObject("/T")] = TextStringObject("Author")
+        state = _review_state(obj)
+        if state is not None:
+            obj.pop("/RC", None)
+            obj[NameObject("/Contents")] = TextStringObject(state)
         if _is_annot(obj):
             for key in (*ANNOT_DATES, "/NM"):
                 obj.pop(key, None)

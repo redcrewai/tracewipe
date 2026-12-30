@@ -7,7 +7,11 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_KEEP = {b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"gAMA", b"cHRM",
             b"sRGB", b"sBIT", b"pHYs", b"bKGD", b"acTL", b"fcTL", b"fdAT",
             b"cICP"}
+SIGNATURES = (b"\xff\xd8", PNG_SIGNATURE, b"GIF8", b"RIFF", b"II*\x00",
+              b"MM\x00*", b"BM")
 WEBP_KEEP = {b"VP8 ", b"VP8L", b"VP8X", b"ALPH", b"ANIM", b"ANMF"}
+WEBP_FRAME_KEEP = {b"VP8 ", b"VP8L", b"ALPH"}
+WEBP_FIXED_SIZES = {b"VP8X": 10, b"ANIM": 6}
 GIF_LOOP_APPS = {b"NETSCAPE2.0", b"ANIMEXTS1.0"}
 TIFF_KEEP = {254, 255, 256, 257, 258, 259, 262, 266, 273, 274, 277, 278,
              279, 280, 281, 282, 283, 284, 296, 317, 318, 319, 320, 322,
@@ -229,24 +233,75 @@ def gif_residuals(data: bytes) -> list[str] | None:
     return None
 
 
+def _webp_chunks(data: bytes, i: int, end: int,
+                 keep: set[bytes]) -> list[str] | None:
+    found = []
+    while i + 8 <= end:
+        fourcc = data[i:i + 4]
+        size = int.from_bytes(data[i + 4:i + 8], "little")
+        body = i + 8
+        if body + size > end:
+            return None
+        name = fourcc.decode("latin1", "replace").strip()
+        extra = size - WEBP_FIXED_SIZES.get(fourcc, size)
+        if fourcc not in keep:
+            found.append(f"WebP chunk '{name}' ({size:,} B)")
+        elif extra > 0:
+            found.append(f"WebP chunk '{name}' with extra data "
+                         f"({extra:,} B)")
+        elif fourcc == b"ANMF":
+            inner = _webp_chunks(data, body + 16, body + size,
+                                 WEBP_FRAME_KEEP)
+            if inner is None:
+                return None
+            found += inner
+        i = body + size + (size & 1)
+    return found if end <= i <= end + 1 else None
+
+
+def webp_c2pa(data: bytes) -> bytes:
+    i = 12
+    riff_end = min(len(data), 8 + int.from_bytes(data[4:8], "little"))
+    while i + 8 <= riff_end:
+        end = i + 8 + int.from_bytes(data[i + 4:i + 8], "little")
+        if data[i:i + 4] == b"C2PA":
+            return data[i + 8:end] if end <= riff_end else b""
+        i = end + (end - i & 1)
+    return b""
+
+
+def gif_c2pa(data: bytes) -> bytes:
+    if len(data) < 13:
+        return b""
+    flags = data[10]
+    i: int | None = 13 + (3 * 2 ** ((flags & 7) + 1) if flags & 0x80 else 0)
+    while i is not None and i + 10 <= len(data):
+        if data[i] == 0x2C:
+            local = data[i + 9]
+            i += 11 + (3 * 2 ** ((local & 7) + 1) if local & 0x80 else 0)
+        elif data[i] != 0x21:
+            return b""
+        elif data[i + 1:i + 11] == b"\xff\x0bC2PA_GIF":
+            i += 14
+            store = bytearray()
+            while i < len(data) and data[i]:
+                store += data[i + 1:i + 1 + data[i]]
+                i += 1 + data[i]
+            return bytes(store)
+        else:
+            i += 2
+        i = _gif_skip_blocks(data, i)
+    return b""
+
+
 def webp_residuals(data: bytes) -> list[str] | None:
     if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
         return None
-    found = []
     riff_end = 8 + int.from_bytes(data[4:8], "little")
     if riff_end > len(data):
         return None
-    i = 12
-    while i + 8 <= riff_end:
-        fourcc = data[i:i + 4]
-        size = int.from_bytes(data[i + 4:i + 8], "little")
-        if fourcc not in WEBP_KEEP:
-            name = fourcc.decode("latin1", "replace").strip()
-            found.append(f"WebP chunk '{name}' ({size:,} B)")
-        if i + 8 + size > riff_end:
-            return None
-        i += 8 + size + (size & 1)
-    if not riff_end <= i <= riff_end + 1:
+    found = _webp_chunks(data, 12, riff_end, WEBP_KEEP)
+    if found is None:
         return None
     if riff_end < len(data):
         found.append(f"{len(data) - riff_end:,} bytes after the end of the "

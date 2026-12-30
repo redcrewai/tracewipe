@@ -2,9 +2,12 @@ import io
 import json
 import struct
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
+import numpy as np
 from PIL import Image, PngImagePlugin
+from PIL.TiffImagePlugin import AppendingTiffWriter, ImageFileDirectory_v2
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import (ArrayObject, DictionaryObject, IndirectObject,
                            NameObject, NumberObject, StreamObject,
@@ -81,16 +84,28 @@ def _jumbf(kind: bytes, label: str, *children: bytes) -> bytes:
     return _box(b"jumb", _box(b"jumd", desc) + b"".join(children))
 
 
-def ai_c2pa_jpeg() -> bytes:
+def broken_c2pa_stores() -> list[bytes]:
+    store = c2pa_store()
+    inner = _jumbf(b"c2ma", "urn:c2pa:0")
+    return [store[:32], store[:-20], _jumbf(b"c2pa", "c2pa"),
+            _jumbf(b"c2pa", "c2pa", inner[:-4]),
+            _jumbf(b"c2pa", "c2pa", inner, b"\x00" * 8),
+            _jumbf(b"c2pa", "c2pa", _box(b"json", b"{}"))]
+
+
+def c2pa_store(source: str = AI_SOURCE) -> bytes:
     actions = {"actions": [{"action": "c2pa.created",
-                            "digitalSourceType": AI_SOURCE}]}
-    store = _jumbf(
+                            "digitalSourceType": source}]}
+    return _jumbf(
         b"c2pa", "c2pa",
         _jumbf(b"c2ma", "urn:c2pa:00000000-0000-4000-8000-000000000000",
                _jumbf(b"c2as", "c2pa.assertions",
                       _jumbf(b"json", "c2pa.actions.v2",
                              _box(b"json", json.dumps(actions).encode())))))
-    payload = b"JP" + struct.pack(">HI", 1, 1) + store
+
+
+def ai_c2pa_jpeg(source: str = AI_SOURCE) -> bytes:
+    payload = b"JP" + struct.pack(">HI", 1, 1) + c2pa_store(source)
     segment = b"\xff\xeb" + struct.pack(">H", len(payload) + 2) + payload
     img = Image.linear_gradient("L").resize((96, 64)).convert("RGB")
     buf = io.BytesIO()
@@ -120,6 +135,14 @@ def png_with_private_text() -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", (8, 8), (1, 2, 3)).save(buf, "PNG", pnginfo=info)
     return buf.getvalue()
+
+
+def jpeg_with_xmp(attributes: str) -> bytes:
+    xmp = (f'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://'
+           f'www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description '
+           f'{attributes}/></rdf:RDF></x:xmpmeta>')
+    return jpeg_with_segment(
+        0xE1, b"http://ns.adobe.com/xap/1.0/\x00" + xmp.encode())
 
 
 def _content_types(emf: bool) -> str:
@@ -339,3 +362,99 @@ def pdf_text(data: bytes) -> str:
 def zip_members(data: bytes) -> dict[str, bytes]:
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         return {name: zf.read(name) for name in zf.namelist()}
+
+
+def webp_with_frame_data(extra: bytes) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32), "red").save(
+        buf, "WEBP", save_all=True,
+        append_images=[Image.new("RGB", (32, 32), "blue")])
+    data = buf.getvalue()
+    start = data.index(b"ANMF")
+    size = int.from_bytes(data[start + 4:start + 8], "little")
+    end = start + 8 + size
+    frame = struct.pack("<I", size + len(extra)) + data[start + 8:end]
+    data = data[:start + 4] + frame + extra + data[end + (size & 1):]
+    return data[:4] + struct.pack("<I", len(data) - 8) + data[8:]
+
+
+def jpeg_with_segment(marker: int, payload: bytes) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32), "red").save(buf, "JPEG")
+    data = buf.getvalue()
+    return (data[:2] + bytes([0xFF, marker])
+            + struct.pack(">H", len(payload) + 2) + payload + data[2:])
+
+
+def jpeg_with_split_c2pa(store: bytes, size: int) -> bytes:
+    parts = [store[i:i + size] for i in range(8, len(store), size)]
+    segments = b""
+    for number, part in enumerate(parts, 1):
+        payload = b"JP" + struct.pack(">HI", 1, number) + store[:8] + part
+        segments += (b"\xff\xeb" + struct.pack(">H", len(payload) + 2)
+                     + payload)
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32), "red").save(buf, "JPEG")
+    data = buf.getvalue()
+    return data[:2] + segments + data[2:]
+
+
+def tiff_with_c2pa_on_last_page(store: bytes) -> bytes:
+    buf = io.BytesIO()
+    with AppendingTiffWriter(buf, True) as writer:
+        for page in range(3):
+            info = ImageFileDirectory_v2()
+            if page == 2:
+                info.tagtype[52545] = 7
+                info[52545] = store
+            Image.new("RGB", (32, 32), "red").save(writer, "TIFF",
+                                                   tiffinfo=info)
+            writer.newFrame()
+        return buf.getvalue()
+
+
+def image_with_c2pa_field(fmt: str, store: bytes) -> bytes:
+    if fmt == "JPEG":
+        return jpeg_with_segment(0xEB, b"JP" + struct.pack(">HI", 1, 1)
+                                 + store)
+    buf = io.BytesIO()
+    options: dict[str, Any] = {}
+    if fmt == "TIFF":
+        info = ImageFileDirectory_v2()
+        info.tagtype[52545] = 7
+        info[52545] = store
+        options["tiffinfo"] = info
+    Image.new("RGB", (32, 32), "red").save(buf, fmt, **options)
+    data = buf.getvalue()
+    if fmt == "PNG":
+        chunk = b"caBX" + store
+        return (data[:33] + struct.pack(">I", len(store)) + chunk
+                + struct.pack(">I", zlib.crc32(chunk)) + data[33:])
+    if fmt == "WEBP":
+        data += (b"C2PA" + struct.pack("<I", len(store)) + store
+                 + bytes(len(store) & 1))
+        return data[:4] + struct.pack("<I", len(data) - 8) + data[8:]
+    if fmt == "GIF":
+        blocks = b"".join(
+            bytes([len(store[i:i + 255])]) + store[i:i + 255]
+            for i in range(0, len(store), 255))
+        return (data[:-1] + b"\x21\xff\x0bC2PA_GIF\x01\x00\x00" + blocks
+                + b"\x00\x3b")
+    return data
+
+def stealth_png(mark: bytes) -> bytes:
+    bits = np.unpackbits(np.frombuffer(
+        mark + (32).to_bytes(4, "big") + b"cat!", np.uint8))
+    pixels = np.full((40, 30, 4), 254, np.uint8)
+    if mark in (b"stealth_pnginfo", b"stealth_pngcomp"):
+        plane = pixels[..., 3].T.reshape(-1).copy()
+        plane[:len(bits)] |= bits
+        pixels[..., 3] = plane.reshape(30, 40).T
+    else:
+        plane = pixels[..., :3].transpose(1, 0, 2).reshape(-1).copy()
+        plane[:len(bits)] |= bits
+        pixels[..., :3] = plane.reshape(30, 40, 3).transpose(1, 0, 2)
+        pixels = pixels[..., :3]
+    buf = io.BytesIO()
+    Image.fromarray(pixels).save(buf, "PNG")
+    return buf.getvalue()
