@@ -138,6 +138,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - Most invisible Unicode characters stayed in cleaned text without being reported, and the result was **Clean**. Every character that Unicode defines as invisible by default is now removed, apart from those that TraceWipe keeps for emoji and for the spelling of some scripts. If you cleaned text, clean the original again.
 - Zero-width joiners stayed between letters of scripts that do not use them, such as Chinese, Japanese, Korean, Hebrew and Thai, and the result was **Clean**. They are now removed.
 - Data hidden in variation selectors after emoji and Chinese characters stayed in cleaned text, and the result was **Clean**. After emoji and symbols, only the selectors that choose their text or emoji style, or a variant of an operator, are kept. After Chinese characters they are kept and the text is **Partly checked**, because Japanese names use them too.
+- PDF files made by saving web pages kept the addresses and times of the captured pages, although web capture information was listed as removed. If you cleaned such files, clean the originals again.
 
 ### Removed
 

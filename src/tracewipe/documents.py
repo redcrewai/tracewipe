@@ -309,6 +309,8 @@ TRAILER_ROOTS = ("/Root", "/Info", "/Encrypt")
 SIG_TYPES = {"/Sig", "/DocTimeStamp"}
 SIG_KEYS = {"/Name", "/Reason", "/Location", "/ContactInfo"}
 SIG_ROOT_KEYS = ("/Perms", "/DSS")
+WEB_CAPTURE_TREES = ("/URLS", "/IDS")
+WEB_CAPTURE_KEYS = ("/ID", "/PZ")
 XMP_SNIFF_LIMIT = 4 * 1024 * 1024
 XMP_MARKERS = ("<x:xmpmeta", "<?xpacket", "<rdf:RDF")
 XMP_KEY_RE = re.compile(r"\b\w+:(" + "|".join(detect.XMP_KEYS) + r")\b")
@@ -1733,6 +1735,11 @@ def _is_xmp_stream(ref: tuple[int, int], obj: Any,
     return any(marker in sample for marker in XMP_MARKERS)
 
 
+def _is_captured_kind(obj: DictionaryObject) -> bool:
+    return (_value(obj, "/Type") in ("/Page", "/Template")
+            or _value(obj, "/Subtype") == "/Image")
+
+
 def _inspect_pdf_object(ref: tuple[int, int], obj: Any, result: Inspection,
                         counts: Counter[str],
                         xmp_targets: set[tuple[int, int]]) -> None:
@@ -1751,7 +1758,8 @@ def _inspect_pdf_object(ref: tuple[int, int], obj: Any, result: Inspection,
     if "/XFA" in obj:
         result.unchecked.append(f"XFA form data (object {idnum}) not "
                                 f"inspected")
-    if "/SpiderInfo" in obj:
+    if "/SpiderInfo" in obj or (_is_captured_kind(obj) and any(
+            key in obj for key in WEB_CAPTURE_KEYS)):
         result.findings.append("Web capture information")
     counts["page thumbnail"] += (_value(obj, "/Type") == "/Page"
                                  and "/Thumb" in obj)
@@ -2106,6 +2114,10 @@ def inspect_pdf(data: bytes) -> Inspection:
         result.findings.append(
             f"{_count(counts['metadata references'], 'object')} "
             f"referencing XMP metadata")
+    names = _value(reader.root_object, "/Names")
+    if isinstance(names, DictionaryObject) and any(
+            key in names for key in WEB_CAPTURE_TREES):
+        result.findings.append("Web capture sources")
     if "/DSS" in reader.root_object:
         result.findings.append("Document security store (signature "
                                "certificates)")
@@ -2128,6 +2140,10 @@ def clean_pdf(data: bytes) -> tuple[bytes, list[str]]:
     root = writer.root_object
     removed = [root.pop(key, None) for key in SIG_ROOT_KEYS]
     signed = any(item is not None for item in removed)
+    names = _value(root, "/Names")
+    if isinstance(names, DictionaryObject):
+        for key in WEB_CAPTURE_TREES:
+            names.pop(key, None)
     pages = _tree_pages(writer)
     for index, obj in enumerate(writer._objects):
         if (isinstance(obj, DictionaryObject) and index + 1 not in pages
@@ -2149,6 +2165,9 @@ def clean_pdf(data: bytes) -> tuple[bytes, list[str]]:
             obj.pop("/MetaData", None)
         if _value(obj, "/Type") == "/Page":
             obj.pop("/Thumb", None)
+        if _is_captured_kind(obj):
+            for key in WEB_CAPTURE_KEYS:
+                obj.pop(key, None)
         _layer_usage(obj).pop("/User", None)
         if _is_markup_annot(obj) and "/T" in obj:
             obj[NameObject("/T")] = TextStringObject("Author")

@@ -512,6 +512,65 @@ def test_pdf_undecodable_image_chain_is_not_clean() -> None:
                for u in documents.inspect_pdf(cleaned).unchecked)
 
 
+def web_capture_names(trees: tuple[str, ...]) -> DictionaryObject:
+    content_set = pdf_dict(
+        S=NameObject("/SPS"), T=TextStringObject("CAPTURE_TITLE"),
+        SI=pdf_dict(AU=TextStringObject("https://intranet/CAPTURE_TOKEN"),
+                    TS=TextStringObject("D:20210304050607Z")))
+    tree = pdf_dict(Kids=ArrayObject([pdf_dict(Names=ArrayObject(
+        [TextStringObject("CAPTURE_KEY"), content_set]))]))
+    return pdf_dict(
+        Dests=pdf_dict(Names=ArrayObject()),
+        Fonts=pdf_dict(URLS=TextStringObject("other use")),
+        **dict.fromkeys(trees, tree))
+
+
+@pytest.mark.parametrize("trees", [("URLS", "IDS"), ("URLS",), ("IDS",)])
+def test_pdf_web_capture_sources_are_removed(trees: tuple[str, ...]) -> None:
+    data = pdf_with("/Names", web_capture_names(trees))
+    assert "Web capture sources" in documents.inspect_pdf(data).findings
+    cleaned = documents.clean_pdf(data)[0]
+    text = pdf_text(cleaned)
+    assert "CAPTURE" not in text and "20210304" not in text
+    assert "other use" in text
+    root = PdfReader(io.BytesIO(cleaned)).root_object
+    assert "/Dests" in root["/Names"]
+    after = documents.inspect_pdf(cleaned)
+    assert after.findings == [] and after.unchecked == []
+
+
+def test_pdf_web_capture_ids_of_page_templates_are_removed() -> None:
+    def build(writer: PdfWriter, page: Any) -> None:
+        template = writer._add_object(DictionaryObject({
+            NameObject("/Type"): NameObject("/Template"),
+            NameObject("/ID"): TextStringObject("CAPTURE-janedoe")}))
+        writer._root_object[NameObject("/Names")] = DictionaryObject({
+            NameObject("/Templates"): DictionaryObject({
+                NameObject("/Names"): ArrayObject([
+                    TextStringObject("a"), template])})})
+
+    data = _pdf_with(build)
+    assert "Web capture information" in documents.inspect_pdf(data).findings
+    assert "CAPTURE" not in pdf_text(documents.clean_pdf(data)[0])
+
+
+def test_pdf_web_capture_ids_of_pages_and_images_are_removed() -> None:
+    def build(writer: PdfWriter, page: Any) -> None:
+        _image(writer, page, b"\x00" * 768, [])
+        image = page["/Resources"]["/XObject"]["/Im0"]
+        for obj in (page, image):
+            obj[NameObject("/ID")] = TextStringObject("CAPTURE-janedoe")
+        page[NameObject("/PZ")] = NumberObject(1)
+
+    data = _pdf_with(build)
+    found = documents.inspect_pdf(data).findings
+    assert "Web capture information" in found
+    cleaned = documents.clean_pdf(data)[0]
+    assert "CAPTURE" not in pdf_text(cleaned)
+    assert "/PZ" not in PdfReader(io.BytesIO(cleaned)).pages[0]
+    assert documents.inspect_pdf(cleaned).findings == []
+
+
 def test_pdf_jpeg2000_is_reported_unchecked() -> None:
     data = _pdf_with(lambda w, p: _image(w, p, b"\x00" * 16,
                                          ["/JPXDecode"]))
