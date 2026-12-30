@@ -134,9 +134,10 @@ def inspect(path: Path, kind: str,
     if len(text) > pipeline.MAX_TEXT:
         raise pipeline.InputError(
             f"Text is longer than {pipeline.MAX_TEXT:,} characters")
-    return (documents.text_findings(documents.scan_text(text)[1]),
-            documents.unchecked_markup(text,
-                                       pipeline.safe_suffix(path.name)))
+    cleaned, segments = documents.scan_text(text)
+    return (documents.text_findings(segments),
+            documents.unchecked_text(cleaned,
+                                     pipeline.safe_suffix(path.name)))
 
 
 def ask(process_worker: worker.Worker, action: str, path: Path,

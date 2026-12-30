@@ -107,9 +107,9 @@ def test_decode_text_keeps_the_encoding(data: bytes,
 def test_leading_comments_do_not_hang_the_html_check() -> None:
     comments = "<!-- a -->\n" * 5000
     started = time.perf_counter()
-    assert documents.unchecked_markup(comments + "# Title\n", ".md") == []
-    assert documents.unchecked_markup("<!-- x" * 5000, ".md") == []
-    assert documents.unchecked_markup(comments + "<html>", ".md")
+    assert documents.unchecked_text(comments + "# Title\n", ".md") == []
+    assert documents.unchecked_text("<!-- x" * 5000, ".md") == []
+    assert documents.unchecked_text(comments + "<html>", ".md")
     assert time.perf_counter() - started < 5
 
 
@@ -2286,6 +2286,15 @@ def test_text_removes_joiners_from_scripts_that_do_not_join(
          "hebrew-holam"])
 def test_text_keeps_joiners_that_shape_words(text: str) -> None:
     assert documents.scan_text(text)[0] == text
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("\U0001F600\ufe05", "\U0001F600"), ("\u2764\ufe00", "\u2764"),
+    ("\u2764\ufe0f", "\u2764\ufe0f"), ("\u2764\ufe0e", "\u2764\ufe0e"),
+    ("\u2229\ufe00", "\u2229\ufe00"), ("\u2229\ufe01", "\u2229")])
+def test_text_keeps_only_real_selectors_after_symbols(
+        text: str, expected: str) -> None:
+    assert documents.scan_text(text)[0] == expected
 
 
 def with_properties(core: str = "", app: str = "",

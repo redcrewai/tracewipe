@@ -48,6 +48,12 @@ MONGOLIAN_SELECTORS = {"\u180b", "\u180c", "\u180d", "\u180f"}
 EMOJI_EXTRA = {0x00A9, 0x00AE, 0x203C, 0x2049, 0x3030, 0x303D, 0x3297,
                0x3299}
 KEYCAP_BASES = set("#*0123456789")
+OPERATORS_WITH_VARIANTS = set(
+    "\u2205\u2229\u222a\u2268\u2269\u2272\u2273\u228a\u228b\u2293\u2294\u2295"
+    "\u2297\u229c\u22da\u22db\u2a3c\u2a3d\u2a9d\u2a9e\u2aac\u2aad\u2acb\u2acc")
+IDEOGRAPH_SELECTOR_RE = re.compile(
+    "[\u3400-\u9fff\U00020000-\U0003ffff]"
+    "[\ufe00-\ufe0f\U000e0100-\U000e01ef]")
 CONFUSABLES = {
     "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
     "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u0456": "i",
@@ -393,7 +399,10 @@ def _classify(ch: str, prev: str, nxt: str,
     if 0xFE00 <= cp <= 0xFE0F:
         if ch == "\ufe0f" and prev in KEYCAP_BASES and nxt == "⃣":
             return "keep", ch
-        if prev and not _is_vs(prev) and (_is_emoji(prev) or _is_cjk(prev)):
+        if prev and not _is_vs(prev) and (
+                _is_cjk(prev)
+                or (_is_emoji(prev) and ch in ("\ufe0e", "\ufe0f"))
+                or (prev in OPERATORS_WITH_VARIANTS and ch == "\ufe00")):
             return "keep", ch
         return "removed", ""
     if 0xE0100 <= cp <= 0xE01EF:
@@ -492,10 +501,15 @@ def text_findings(segments: list[dict[str, str]]) -> list[str]:
     return lines
 
 
-def unchecked_markup(text: str, suffix: str) -> list[str]:
+def unchecked_text(text: str, suffix: str) -> list[str]:
+    unchecked = []
     if suffix in (".html", ".htm") or HTML_START_RE.match(text):
-        return [HTML_UNCHECKED]
-    return []
+        unchecked.append(HTML_UNCHECKED)
+    if count := len(IDEOGRAPH_SELECTOR_RE.findall(text)):
+        unchecked.append(
+            f"{_count(count, 'variation selector')} after Chinese characters "
+            f"(retained; can choose the form of a character or hide data)")
+    return unchecked
 
 
 @dataclass

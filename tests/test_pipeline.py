@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from lxml import etree
 from PIL import EpsImagePlugin, Image, WmfImagePlugin
-from tracewipe import detect, pipeline
+from tracewipe import detect, pipeline, scan
 from samples import (W15_NS, ai_sample, jpeg_with_exif, make_docx, make_pdf,
                      png_with_prompt, zip_members)
 
@@ -115,6 +115,21 @@ def test_second_run_gets_unique_name(engine: pipeline.Engine,
     second = pipeline.clean_file(engine, src, "a.jpg")
     assert first.saved != second.saved
     assert second.saved.name == "a.clean-1.jpg"
+
+
+@pytest.mark.parametrize("text, status", [
+    ("\u845b\U000e0155\u57ce", "partial"), ("\u845b\ufe00", "partial"),
+    ("\u845b\u200b\U000e0155", "partial"), ("\u845b\u57ce", "clean")])
+def test_selectors_after_ideographs_are_not_called_clean(
+        engine: pipeline.Engine, tmp_path: Path, text: str,
+        status: str) -> None:
+    r = pipeline.clean_text(engine, text)
+    assert r.status == status
+    assert r.saved.read_text("utf-8") == text.replace("\u200b", "")
+    source = tmp_path / "in.txt"
+    source.write_text(text, "utf-8")
+    assert bool(scan.inspect(source, "text", None)[1]) == (
+        status == "partial")
 
 
 def test_text(engine: pipeline.Engine) -> None:
