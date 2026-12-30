@@ -19,6 +19,7 @@ Each finding is reported as removed, still present or not checked.
 The web interface and the command-line tools open files in a separate process. If a damaged or malicious file crashes it, uses too much memory or takes too long, only that file fails, and a new process handles the next one.
 
 - One file can take up to 5 minutes and 6 GB of memory, including the programs it starts, such as ExifTool. On Linux, the memory limit applies to each program separately. macOS does not enforce it.
+- A report lists up to 1,000 lines of each kind for one file, and then says how many more there are.
 - One process handles several files, and is replaced after any failure.
 - The process has the same rights as you. The limits contain crashes and hangs, but they are not a sandbox against a file that takes control of it.
 

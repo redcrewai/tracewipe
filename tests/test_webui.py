@@ -183,8 +183,10 @@ def result(**changes: Any) -> pipeline.Result:
             "input_bytes": 100, "output_bytes": 80, "changed": True,
             "saved": Path("a.clean.jpg"), "download": Path("a.clean.jpg"),
             "before": ["GPS"], "after": [], "notes": [], "layers": [],
-            "facts": [], "elapsed_ms": 10}
-    return pipeline.Result(**(base | changes))
+            "facts": [], "elapsed_ms": 10} | changes
+    removed = pipeline.removed_lines(base["kind"], base["before"],
+                                     base["after"])
+    return pipeline.Result(**{"removed": removed} | base)
 
 
 @pytest.mark.parametrize("changes, title", [

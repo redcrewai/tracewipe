@@ -185,7 +185,7 @@ def clean_one(path: Path, engine: pipeline.Engine, fmt: str,
               quality: int) -> Outcome:
     result = pipeline.clean_file(engine, path, path.name, fmt, quality)
     shutil.rmtree(result.download.parent.parent, ignore_errors=True)
-    removed = len(result.removed)
+    removed = terminal.count_lines(result.removed)
     return Outcome(result.status, f" -> {result.saved}",
                    f"{plural(removed, 'item')} removed" if removed
                    else "nothing to remove",

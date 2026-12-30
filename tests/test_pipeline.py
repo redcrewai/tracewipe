@@ -945,18 +945,11 @@ def test_damaged_file_is_not_called_unsupported(name: str,
 
 
 
-def test_pdf_item_that_stays_is_not_listed_as_removed(
-        tmp_path: Path) -> None:
+def test_pdf_item_that_stays_is_not_listed_as_removed() -> None:
     kept = "File path in object {}: C:\\Users\\jane\\a.pdf (retained)"
-    result = pipeline.Result(
-        name="a.pdf", kind="pdf", label="PDF document", input_bytes=1,
-        output_bytes=1, changed=True, saved=tmp_path, download=tmp_path,
-        before=["Document information (object 1): Author: Jane",
-                kept.format(7)],
-        after=[kept.format(4)], notes=[], layers=[], facts=[], elapsed_ms=1)
-    assert result.removed == [
-        "Document information (object 1): Author: Jane"]
-    assert result.status == "residual"
+    gone = "Document information (object 1): Author: Jane"
+    assert pipeline.removed_lines(
+        "pdf", [gone, kept.format(7)], [kept.format(4)]) == [gone]
 
 
 def test_output_folder_cannot_be_a_file(engine: pipeline.Engine,

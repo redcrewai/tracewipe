@@ -12,7 +12,7 @@ from typing import Any
 
 TIME_LIMIT = 300
 MEMORY_LIMIT = 6 * 1024 ** 3
-MAX_REPLY = 512 * 1024 ** 2
+MAX_REPLY = 64 * 1024 ** 2
 POLL_SECONDS = 0.5
 EXIT_SECONDS = 10
 COMMAND = [sys.executable, "-P", "-X", "utf8", "-m",

@@ -12,11 +12,13 @@ from types import ModuleType
 from typing import Any, BinaryIO
 from PIL import Image
 from tracewipe import clean_image, detect, pipeline, scan
+from tracewipe.terminal import shortened
 
 JOB_EXTENDED_LIMITS = 9
 JOB_FLAGS = 0x200 | 0x400 | 0x2000
 RESOURCE = (None if os.name == "nt"
             else importlib.import_module("resource"))
+REPORT_LISTS = ("before", "after", "notes", "unchecked", "removed")
 
 
 class _BasicLimits(ctypes.Structure):
@@ -69,10 +71,14 @@ def _limit_posix(memory: int) -> None:
             continue
 
 
+def _short_report(report: dict[str, Any]) -> dict[str, Any]:
+    return report | {key: shortened(report[key]) for key in REPORT_LISTS}
+
+
 def _clean(repo: ModuleType | None, request: dict[str, Any]) -> Any:
-    return pipeline.process(
+    return _short_report(pipeline.process(
         Path(request["job"]), Path(request["path"]), request["name"],
-        request["fmt"], request["quality"], repo)
+        request["fmt"], request["quality"], repo))
 
 
 def _classify(repo: ModuleType | None, request: dict[str, Any]) -> Any:
@@ -80,7 +86,8 @@ def _classify(repo: ModuleType | None, request: dict[str, Any]) -> Any:
 
 
 def _inspect(repo: ModuleType | None, request: dict[str, Any]) -> Any:
-    return scan.inspect(Path(request["path"]), request["kind"], repo)
+    return [shortened(lines) for lines in scan.inspect(
+        Path(request["path"]), request["kind"], repo)]
 
 
 def _detect(repo: ModuleType | None, request: dict[str, Any]) -> Any:
@@ -93,9 +100,9 @@ def _format(repo: ModuleType | None, request: dict[str, Any]) -> Any:
 
 
 def _image(repo: ModuleType | None, request: dict[str, Any]) -> Any:
-    return clean_image.clean_and_check(
+    return _short_report(clean_image.clean_and_check(
         Path(request["path"]), Path(request["out"]), request["fmt"],
-        request["quality"], repo)
+        request["quality"], repo))
 
 
 ACTIONS: dict[str, Callable[[ModuleType | None, dict[str, Any]], Any]] = {

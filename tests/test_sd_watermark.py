@@ -136,8 +136,7 @@ def test_pixel_mark_is_never_listed_as_removed(
     assert (clean_image.MARK_UNREADABLE in r.notes) is (not left)
     copy = tmp_path / "b.png"
     rep = clean_image.clean_and_check(path, copy, "png", 95, None)
-    clean_image._print_result(path, copy, "png", rep["notes"], rep["before"],
-                              rep["after"], rep["unchecked"], 1, 1)
+    clean_image._print_result(path, copy, "png", rep)
     out = capsys.readouterr().out
     assert "Removed (0)" in out and "\u2713 SDXL" not in out
     assert (clean_image.MARK_UNREADABLE in out) is (not left)

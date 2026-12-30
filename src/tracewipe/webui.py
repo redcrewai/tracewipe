@@ -480,7 +480,7 @@ def banner(tone: str, head: str, body: str, extra: str = "") -> str:
 
 
 def verdict(r: pipeline.Result) -> tuple[str, str]:
-    removed = len(r.removed)
+    removed = terminal.count_lines(r.removed)
     lost = clean_image.split_notes(r.unchecked)[1]
     if r.status == "partial" and lost:
         others = ("" if len(r.unchecked) == len(lost) else
@@ -491,12 +491,13 @@ def verdict(r: pipeline.Result) -> tuple[str, str]:
                 f"{removed} item(s) removed. Keep the original, because the "
                 f"other pages or frames are not in the copy.{others}")
     if r.status == "partial":
-        return (f"Partly checked: {len(r.unchecked)} item(s) could not be "
-                f"inspected",
+        return (f"Partly checked: {terminal.count_lines(r.unchecked)} item(s) "
+                f"could not be inspected",
                 f"{removed} item(s) removed. Open the parts listed under Not "
                 f"checked and check them yourself before you share the file.")
     if r.status == "residual":
-        return (f"Residual data: {len(r.after)} item(s) still detectable",
+        return (f"Residual data: {terminal.count_lines(r.after)} item(s) "
+                f"still detectable",
                 f"{removed} item(s) removed. The items under Still present "
                 f"are in the copy. If you do not want to share them, remove "
                 f"them in the program that made the file, then clean it "
@@ -536,7 +537,8 @@ def findings_html(r: pipeline.Result) -> str:
                            for line in items[tone])
             parts.append(
                 f'<section class="tw-group tw-{tone}"><h3>{ICONS[tone]} '
-                f'{title} <span class="tw-count">({len(items[tone])})'
+                f'{title} <span class="tw-count">'
+                f'({terminal.count_lines(items[tone])})'
                 f"</span></h3><ul>{rows}</ul></section>")
     if not any(items.values()):
         parts.append("<p>TraceWipe found nothing to remove in the "
@@ -637,12 +639,13 @@ def _entry(name: str, result: pipeline.Result | None,
     elif result.status == "partial":
         lost = clean_image.split_notes(result.unchecked)[1]
         what = ("pages missing" if lost
-                else f"{len(result.unchecked)} not checked")
+                else f"{terminal.count_lines(result.unchecked)} not checked")
         title = f"\u2754 Partly checked: {name} ({what})"
     elif result.clean:
         title = f"\u2705 Clean: {name}"
     else:
-        title = f"\u26a0 Residual data: {name} ({len(result.after)} left)"
+        title = (f"\u26a0 Residual data: {name} "
+                 f"({terminal.count_lines(result.after)} left)")
     return {"name": name, "title": title, "result": result, "error": error}
 
 

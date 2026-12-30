@@ -357,32 +357,30 @@ def clean_and_check(src: Path, out: Path, fmt: str, quality: int,
     return {"notes": notes,
             "before": found,
             "after": remaining,
+            "removed": removed_lines(found, remaining),
             "unchecked": unchecked + detect.unchecked_layers(after),
             "before_bytes": before["bytes"], "after_bytes": after["bytes"]}
 
 
-def _print_result(src: Path, out: Path, fmt: str, notes: list[str],
-                  b_lines: list[str], a_lines: list[str],
-                  unchecked: list[str], before_bytes: int,
-                  after_bytes: int) -> None:
-    detect.emit(f"Input:  {src}  ({before_bytes:,} B)")
-    detect.emit(f"Output: {out}  ({after_bytes:,} B, {fmt.upper()})")
-    for n in notes:
+def _print_result(src: Path, out: Path, fmt: str,
+                  rep: dict[str, Any]) -> None:
+    detect.emit(f"Input:  {src}  ({rep['before_bytes']:,} B)")
+    detect.emit(f"Output: {out}  ({rep['after_bytes']:,} B, {fmt.upper()})")
+    for n in rep["notes"]:
         detect.emit(f"note: {n}")
-    removed = removed_lines(b_lines, a_lines)
-    detect.emit(f"\nRemoved ({len(removed)}):")
-    for line in removed:
+    detect.emit(f"\nRemoved ({terminal.count_lines(rep['removed'])}):")
+    for line in rep["removed"]:
         detect.emit(f"  \u2713 {line}")
-    if not b_lines:
+    if not rep["before"]:
         detect.emit("  (nothing detectable in the input)")
     detect.emit("\nStill present:")
-    for line in a_lines:
+    for line in rep["after"]:
         detect.emit(f"  \u2717 {line}")
-    if not a_lines:
+    if not rep["after"]:
         detect.emit("  nothing detectable")
-    if unchecked:
+    if rep["unchecked"]:
         detect.emit("\nNot checked:")
-    for line in unchecked:
+    for line in rep["unchecked"]:
         detect.emit(f"  ? {line}")
     if not detect.HAS_IMWATERMARK:
         detect.emit(f"\n{detect.NO_DECODER_NOTE}")
@@ -391,7 +389,6 @@ def _print_result(src: Path, out: Path, fmt: str, notes: list[str],
 
 def _show_result(screen: terminal.Screen, src: Path, out: Path,
                  rep: dict[str, Any]) -> None:
-    removed = removed_lines(rep["before"], rep["after"])
     state = ("residual" if rep["after"] else "partial" if rep["unchecked"]
              else "clean")
     screen.results([terminal.Row(
@@ -399,7 +396,7 @@ def _show_result(screen: terminal.Screen, src: Path, out: Path,
         f"{rep['before_bytes']:,} B to {rep['after_bytes']:,} B")])
     screen.line(f"Saved to {out}")
     screen.line()
-    screen.facts([("Removed", removed or ["nothing to remove"]),
+    screen.facts([("Removed", rep["removed"] or ["nothing to remove"]),
                   ("Still present", rep["after"] or ["nothing detectable"]),
                   ("Not checked", rep["unchecked"]),
                   ("Notes", rep["notes"])])
@@ -503,9 +500,7 @@ def _run(args: argparse.Namespace, process_worker: Worker, temp: Path,
     if screen:
         _show_result(screen, args.path, out, rep)
     else:
-        _print_result(args.path, out, fmt, rep["notes"], rep["before"],
-                      rep["after"], rep["unchecked"], rep["before_bytes"],
-                      rep["after_bytes"])
+        _print_result(args.path, out, fmt, rep)
     return 1 if rep["after"] or rep["unchecked"] else 0
 
 

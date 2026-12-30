@@ -90,15 +90,12 @@ def test_pdf_xmp_creators_are_all_read() -> None:
     assert documents._xmp_values(text) == {"Ann", "Bob", "Cy"}
 
 
-def test_removed_list_time_stays_linear(tmp_path: Path) -> None:
+def test_removed_list_time_stays_linear() -> None:
     lines = [f"Comment: {i}" for i in range(40_000)]
-    result = pipeline.Result(
-        name="a.svg", kind="svg", label="SVG image", input_bytes=1,
-        output_bytes=1, changed=True, saved=tmp_path, download=tmp_path,
-        before=["gone", *lines], after=lines, notes=[], layers=[], facts=[],
-        elapsed_ms=1)
-    assert seconds(lambda: result.removed) < 1
-    assert result.removed == ["gone"]
+    removed = []
+    assert seconds(lambda: removed.extend(
+        pipeline.removed_lines("svg", ["gone", *lines], lines))) < 1
+    assert removed == ["gone"]
 
 
 def test_svg_with_many_namespaces_time_stays_linear() -> None:

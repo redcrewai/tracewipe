@@ -23,6 +23,9 @@ STATES = {"clean": ("\u2713", "green", "Clean"),
           "partial": ("?", "yellow", "Partly checked"),
           "error": ("\u2717", "red", "Failed"),
           "skipped": ("-", "dim", "Skipped")}
+MAX_LINES = 1000
+MAX_LINE = 500
+MORE_RE = re.compile(r"and ([\d,]+) more")
 UNSAFE_OUTPUT_RE = re.compile(
     "[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
 
@@ -64,6 +67,19 @@ def interruptible(main: Callable[[], int]) -> Callable[[], int]:
             return 130
 
     return run
+
+
+def shortened(lines: list[str]) -> list[str]:
+    shown = [line if len(line) <= MAX_LINE else line[:MAX_LINE - 1] + "\u2026"
+             for line in lines[:MAX_LINES]]
+    more = len(lines) - len(shown)
+    return shown + ([f"and {more:,} more"] if more else [])
+
+
+def count_lines(lines: list[str]) -> int:
+    more = MORE_RE.fullmatch(lines[-1]) if len(lines) > MAX_LINES else None
+    return (len(lines) - 1 + int(more[1].replace(",", "")) if more
+            else len(lines))
 
 
 def plural(n: int, word: str) -> str:

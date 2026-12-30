@@ -112,21 +112,11 @@ class Result:
     layers: list[tuple[str, bool]]
     facts: list[tuple[str, str, str]]
     elapsed_ms: int
+    removed: list[str] = field(default_factory=list)
     unchecked: list[str] = field(default_factory=list)
     preview: tuple[Path, Path] | None = None
     segments: list[dict[str, str]] | None = None
     cleaned_text: str | None = None
-
-    @property
-    def removed(self) -> list[str]:
-        def key(line: str) -> str:
-            return (OBJECT_RE.sub("object", line) if self.kind == "pdf"
-                    else line)
-
-        if self.kind == "image":
-            return clean_image.removed_lines(self.before, self.after)
-        kept = set(map(key, self.after))
-        return [line for line in self.before if key(line) not in kept]
 
     @property
     def status(self) -> str:
@@ -143,6 +133,17 @@ class Result:
     @property
     def limits(self) -> str:
         return LIMITS[self.kind]
+
+
+def removed_lines(kind: str, before: list[str],
+                  after: list[str]) -> list[str]:
+    def key(line: str) -> str:
+        return OBJECT_RE.sub("object", line) if kind == "pdf" else line
+
+    if kind == "image":
+        return clean_image.removed_lines(before, after)
+    kept = set(map(key, after))
+    return [line for line in before if key(line) not in kept]
 
 
 def _expired(path: Path, now: float) -> bool:
@@ -609,7 +610,8 @@ def _finish(engine: Engine, job: Path, kind: str, name: str,
         facts=[(k, fb.get(k, "n/a"), fa.get(k, "n/a"))
                for k in dict.fromkeys([*fb, *fa])],
         elapsed_ms=round((time.perf_counter() - started) * 1000),
-        unchecked=r.get("unchecked", []), preview=r.get("preview"),
+        removed=r["removed"], unchecked=r["unchecked"],
+        preview=r.get("preview"),
         segments=r.get("segments"), cleaned_text=r.get("cleaned_text"))
 
 
@@ -655,7 +657,8 @@ def process(job: Path, src: Path, name: str, fmt_choice: str,
         ext = suffix if suffix in TEXT_EXT else ".txt"
         r = (_copy_text(job, data, ext) if text is None
              else _process_text(job, text, ext, bom, codec))
-    return {"kind": kind, **r}
+    return {"kind": kind, **r,
+            "removed": removed_lines(kind, r["before"], r["after"])}
 
 
 def ask(process_worker: Worker, action: str, temp: Path,
@@ -735,6 +738,7 @@ def clean_text(engine: Engine, text: str) -> Result:
 
     def work() -> Result:
         r = _process_text(job, text, ".txt")
+        r["removed"] = removed_lines("text", r["before"], r["after"])
         return _finish(engine, job, "text", name, text.encode("utf-8"), r,
                        started)
 

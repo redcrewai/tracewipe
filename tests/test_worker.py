@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -7,8 +8,8 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
-from tracewipe import (clean_image, detect, pipeline, scan, worker,
-                       worker_main)
+from tracewipe import (clean_image, detect, pipeline, scan, terminal, webui,
+                       worker, worker_main)
 from samples import jpeg_with_exif, make_docx, make_pdf
 
 HELPER = Path(__file__).with_name("misbehaving_worker.py")
@@ -282,3 +283,58 @@ def test_image_commands_open_files_outside_this_process(
     monkeypatch.setattr(pipeline.Image, "open", refuse)
     monkeypatch.setattr(sys, "argv", ["prog", str(src), *args])
     assert main() == 0
+
+
+def svg_with_comments(count: int) -> bytes:
+    return (b'<svg xmlns="http://www.w3.org/2000/svg">'
+            + b"".join(b"<!--c%d-->" % i for i in range(count))
+            + b"<metadata>Jane Doe</metadata></svg>")
+
+
+def test_long_reports_are_shortened(tmp_path: Path) -> None:
+    path = tmp_path / "a.svg"
+    path.write_bytes(svg_with_comments(30_000))
+    process_worker = worker.Worker(None)
+    try:
+        outcome = scan.report_one(path, "svg", process_worker)
+    finally:
+        process_worker.close()
+    assert outcome.status == "findings"
+    assert len(outcome.found) == terminal.MAX_LINES + 1
+    assert re.fullmatch(r"and 29,\d{3} more", outcome.found[-1])
+
+
+def test_shortened_reports_do_not_call_kept_items_removed(
+        tmp_path: Path) -> None:
+    engine = pipeline.load_engine(tmp_path / "out", None)
+    path = tmp_path / "a.svg"
+    path.write_bytes(svg_with_comments(3000))
+    try:
+        result = pipeline.clean_file(engine, path, path.name)
+    finally:
+        pipeline.close_engine(engine)
+    assert result.status == "residual"
+    assert terminal.count_lines(result.after) == 3000
+    assert len(result.after) == terminal.MAX_LINES + 1
+    assert result.removed
+    assert not any("Comment" in line or " more" in line
+                   for line in result.removed)
+    assert "3000 item(s) still detectable" in webui.verdict(result)[0]
+
+
+def test_long_report_lines_are_cut() -> None:
+    assert terminal.shortened(["x" * 5000, "y"]) == [
+        "x" * (terminal.MAX_LINE - 1) + "\u2026", "y"]
+
+
+def test_a_crafted_file_does_not_end_a_folder_scan(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    for name in ("a.txt", "c.txt"):
+        (tmp_path / name).write_text("fine", "utf-8")
+    (tmp_path / "b.svg").write_bytes(svg_with_comments(100_000))
+    monkeypatch.setattr(sys, "argv", ["tracewipe-scan", str(tmp_path)])
+    assert scan.main() == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert sum(line.startswith("[nothing found]") for line in lines) == 2
+    assert len(lines) < terminal.MAX_LINES + 20
