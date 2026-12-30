@@ -71,6 +71,9 @@ CONFUSABLES = {
 VIRAMA = 9
 HATAF_POINTS = {"\u05b1", "\u05b2", "\u05b3"}
 METEG = "\u05bd"
+MONGOLIAN_VOWEL_SEPARATOR = "\u180e"
+SEPARATED_VOWELS = {"\u1820", "\u1821"}
+ARABIC_DIGIT_RE = re.compile("[\u0660-\u0669\u06f0-\u06f9]")
 HOLAM_AFTER_VAV = ("\u05d5", "\u200c", "\u05b9")
 SCRIPTS_WITHOUT_JOINERS = (
     "CJK", "IDEOGRAPHIC", "HIRAGANA", "KATAKANA", "HALFWIDTH", "FULLWIDTH",
@@ -376,6 +379,14 @@ def _next_kept(text: str) -> list[str]:
     return ahead
 
 
+def _joins_next(ch: str) -> bool:
+    try:
+        unicodedata.lookup(f"{unicodedata.name(ch, '')} INITIAL FORM")
+    except KeyError:
+        return False
+    return True
+
+
 def _keeps_joiner(ch: str, prev: str, nxt: str) -> bool:
     if prev and nxt and (prev == "\ufe0f" or _is_emoji(prev)):
         return ch == "\u200d" and _is_emoji(nxt)
@@ -383,6 +394,13 @@ def _keeps_joiner(ch: str, prev: str, nxt: str) -> bool:
         return True
     if (prev in HATAF_POINTS and nxt == METEG
             or (prev, ch, nxt) == HOLAM_AFTER_VAV):
+        return True
+    if (ch == "\u200d" and nxt != "\u200c" and prev
+            and _joins_next(prev)):
+        return True
+    if (ch == "\u200c" and ARABIC_DIGIT_RE.match(prev)
+            and unicodedata.name(nxt or " ", "").startswith(
+                "ARABIC LETTER")):
         return True
     return (_is_joined_letter(prev) and _is_joined_letter(nxt)
             and not any(unicodedata.name(c, "").startswith(
@@ -419,6 +437,10 @@ def _classify(ch: str, prev: str, nxt: str,
             return "keep", ch
         return "removed", ""
     if ch in MONGOLIAN_SELECTORS and "\u1820" <= prev <= "\u18aa":
+        return "keep", ch
+    if (ch == MONGOLIAN_VOWEL_SEPARATOR and nxt in SEPARATED_VOWELS
+            and ("\u1820" <= prev <= "\u18aa"
+                 or prev in MONGOLIAN_SELECTORS)):
         return "keep", ch
     if (cat in ("Cf", "Cc") or ch in MONGOLIAN_SELECTORS
             or _is_ignorable(ch)):

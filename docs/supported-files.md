@@ -108,7 +108,7 @@ Text pasted into the interface, or `.txt`, `.md`, `.csv`, `.json`, `.html` and o
 - Line and paragraph separators become line breaks.
 - Cyrillic and Greek look-alike letters inside Latin words become their Latin equivalents, for example `paypal` written with a Cyrillic a (U+0430) in place of the first Latin a.
 
-**Kept:** real uses of these characters. That includes emoji sequences built with zero-width joiners and variation selectors, subdivision flags, joiners inside words of scripts that use them, such as Arabic, Persian and Indic scripts, and words written entirely in Cyrillic or Greek. A word that also has other Cyrillic or Greek letters, such as `SMSка`, is not changed, and neither is the Greek letter ν (nu), which formulas use.
+**Kept:** real uses of these characters. That includes emoji sequences built with zero-width joiners and variation selectors, subdivision flags, joiners that scripts such as Arabic, Persian and Indic scripts use, for example in the abbreviation `ه‍.ش`, the Mongolian vowel separator, and words written entirely in Cyrillic or Greek. A word that also has other Cyrillic or Greek letters, such as `SMSка`, is not changed, and neither is the Greek letter ν (nu), which formulas use.
 
 **Reported as not checked:** the metadata, comments, scripts and embedded images of HTML files, text in an unknown encoding, and variation selectors after Chinese characters, which stay in the copy. They choose the form of a character, for example in Japanese names, but can also hide data.
 

@@ -2390,6 +2390,33 @@ def test_text_keeps_joiners_that_shape_words(text: str) -> None:
     assert documents.scan_text(text)[0] == text
 
 
+@pytest.mark.parametrize("text", [
+    "\u182c\u1820\u1828\u180e\u1820", "\u1828\u180b\u180e\u1821",
+    "\u06f1\u06f4\u06f0\u06f3 \u0647\u200d.\u0634", "\u0647\u200d",
+    "\u06f5\u200c\u0627\u0645", "\u0665\u200c\u0645"],
+    ids=["mongolian-vowel", "mongolian-variant", "persian-calendar",
+         "persian-end", "persian-ordinal", "arabic-digit"])
+def test_text_keeps_characters_that_spell_words(text: str) -> None:
+    cleaned, segments = documents.scan_text(text)
+    assert cleaned == text
+    assert documents.text_findings(segments) == []
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("\u1828\u180e\u180e\u1820", "\u1828\u180e\u1820"),
+    ("\u1828\u180e\u1828", "\u1828\u1828"), ("a\u180eb", "ab"),
+    ("\u1828\u180e", "\u1828"), ("\u0647\u200d\u200d.", "\u0647\u200d."),
+    ("\u0627\u200d.", "\u0627."), ("\u0647\u200c.", "\u0647."),
+    ("\u06f5\u200c\u06f5", "\u06f5\u06f5"), ("\u06f5\u200d\u0627",
+                                              "\u06f5\u0627"),
+    ("5\u200c\u0627", "5\u0627"), ("\u200d.", "."),
+    ("\u0647\u200d\u200c\u0647", "\u0647\u200c\u0647"),
+    ("\u06f5\u200c\n", "\u06f5\n"), ("\u06f5\u200c", "\u06f5")])
+def test_text_removes_the_same_characters_elsewhere(
+        text: str, expected: str) -> None:
+    assert documents.scan_text(text)[0] == expected
+
+
 @pytest.mark.parametrize("text, expected", [
     ("\U0001F600\ufe05", "\U0001F600"), ("\u2764\ufe00", "\u2764"),
     ("\u2764\ufe0f", "\u2764\ufe0f"), ("\u2764\ufe0e", "\u2764\ufe0e"),
