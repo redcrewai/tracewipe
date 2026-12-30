@@ -142,6 +142,7 @@ All notable changes to this project are listed here. The format follows [Keep a 
 - PDF files: JPEG images that use the short filter name `/DCT` kept their metadata, and the result was **Clean**. The metadata is now removed.
 - PDF files: images in formats TraceWipe cannot read, such as JBIG2 in scanned documents, were not mentioned. Such files are now **Partly checked**.
 - SVG drawings: images embedded with an unusual address, such as one with the file name `photo(1).png` in it, kept their metadata, and the result was **Clean**. The metadata is now removed. An address TraceWipe cannot read is reported as not checked.
+- Small crafted SVG, Excel, Word and TIFF files could keep TraceWipe busy for the full five minutes per file. They are now cleaned faster or refused. TIFF images with more than 2,000 pages are refused, and images in an Office document over 2,000,000,000 pixels in total are reported as not checked.
 
 ### Removed
 

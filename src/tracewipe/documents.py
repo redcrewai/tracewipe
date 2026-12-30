@@ -31,6 +31,7 @@ from tracewipe import clean_image, containers, detect
 MAX_ZIP_ENTRIES = 10_000
 MAX_ZIP_BYTES = 512 * 1024 * 1024
 MAX_XML_ITEMS = 10_000_000
+MAX_DOCUMENT_PIXELS = 2_000_000_000
 MAX_PDF_BYTES = 512 * 1024 * 1024
 MAX_STREAM_BYTES = 75_000_000
 OFFICE_ERRORS = (zipfile.BadZipFile, zlib.error, LookupError,
@@ -159,6 +160,7 @@ PROPERTY_BINDING_RE = re.compile(
     r"/metadata/core-properties|/extended-?properties"
     r"|6C3C8BC8-F283-45AE-878A-BAB7291924A1"
     r"|6668398D-A668-4E3E-A5EB-62B293D839F1", re.I)
+FIELD_ELEMENTS = {"instrText", "fldSimple"}
 REPORTED_LINKS = {"Relationship", "connection", "dbPr", "fldSimple"}
 REMOVED_WORD = {"rsids", "rsid", "attachedTemplate", "docVars",
                 "mailMerge", "printerSettings"}
@@ -959,15 +961,25 @@ def _inspect_props(role: str, root: ElementTree.Element,
                 result.values.add(value)
 
 
-def _shown_path(paragraph: ElementTree.Element, ns: str) -> str:
-    fields = "".join((el.text or "") + el.get(f"{{{ns}}}instr", "")
-                     for el in paragraph.iter()
-                     if el.tag in (f"{{{ns}}}instrText",
-                                   f"{{{ns}}}fldSimple"))
-    if "FILENAME" not in fields.upper():
-        return ""
-    text = "".join(el.text or "" for el in paragraph.iter(f"{{{ns}}}t"))
-    return _short(text) if LOCAL_PATH_RE.search(text) else ""
+def _shown_paths(root: ElementTree.Element) -> set[str]:
+    paragraphs: list[tuple[list[str], list[str]]] = [([], [])]
+    stack = [(root, paragraphs[0])]
+    while stack:
+        el, paragraph = stack.pop()
+        ns, local = _split(el.tag) if isinstance(el.tag, str) else (None, "")
+        if ns in NS_W:
+            if local == "p":
+                paragraph = ([], [])
+                paragraphs.append(paragraph)
+            elif local in FIELD_ELEMENTS:
+                paragraph[0].append((el.text or "")
+                                    + el.get(f"{{{ns}}}instr", ""))
+            elif local == "t":
+                paragraph[1].append(el.text or "")
+        stack.extend((child, paragraph) for child in reversed(el))
+    texts = ["".join(text) for fields, text in paragraphs[1:]
+             if "FILENAME" in "".join(fields).upper()]
+    return {_short(text) for text in texts if LOCAL_PATH_RE.search(text)}
 
 
 def _inspect_xml(name: str, part: bytes, role: str, result: Inspection,
@@ -988,6 +1000,7 @@ def _inspect_xml(name: str, part: bytes, role: str, result: Inspection,
     controls: list[str] = []
     paths: set[str] = set()
     unknown: set[str] = set()
+    has_fields = False
     for el in root.iter():
         if not isinstance(el.tag, str):
             continue
@@ -1000,9 +1013,7 @@ def _inspect_xml(name: str, part: bytes, role: str, result: Inspection,
         if (local in FORMULA_ELEMENTS and LOCAL_PATH_RE.search(text)
                 and (ns in FORMULA_NS or CHART_NS_RE.fullmatch(ns or ""))):
             paths.add(_short(text))
-        if (local == "p" and ns in NS_W
-                and (shown_path := _shown_path(el, ns))):
-            paths.add(shown_path)
+        has_fields |= local in FIELD_ELEMENTS
         if (local in ("pivotCacheRecords", "sharedItems") and ns in NS_SS
                 and len(el) and PIVOT_DATA not in result.findings):
             result.findings.append(PIVOT_DATA)
@@ -1047,6 +1058,8 @@ def _inspect_xml(name: str, part: bytes, role: str, result: Inspection,
                 elif local not in REPORTED_LINKS:
                     result.findings.append(f"File path in {name}: "
                                            f"{_short(value)} (retained)")
+    if has_fields:
+        paths |= _shown_paths(root)
     if paths:
         result.findings.append(f"File path in {name}: "
                                f"{_listing(sorted(paths))} (retained)")
@@ -1058,13 +1071,26 @@ def _inspect_xml(name: str, part: bytes, role: str, result: Inspection,
                                f"{_listing(sorted(unknown))} (retained)")
 
 
-def _decodes(data: bytes) -> bool:
+class PixelBudget:
+    def __init__(self) -> None:
+        self.left = MAX_DOCUMENT_PIXELS
+
+    def spend(self, im: Image.Image, frames: int) -> None:
+        pixels = im.size[0] * im.size[1] * frames
+        if pixels > self.left:
+            raise ValueError(f"the images of the file have too many pixels "
+                             f"in total (limit {MAX_DOCUMENT_PIXELS:,})")
+        self.left -= pixels
+
+
+def _decodes(data: bytes, budget: PixelBudget) -> bool:
     try:
         with Image.open(io.BytesIO(data),
                         formats=containers.IMAGE_FORMATS) as im:
             animated = (im.format or "").lower() in ("gif", "webp")
             frames = getattr(im, "n_frames", 1) if animated else 1
             clean_image.check_limits(im, frames)
+            budget.spend(im, frames)
             for frame in range(frames):
                 im.seek(frame)
                 im.load()
@@ -1074,7 +1100,8 @@ def _decodes(data: bytes) -> bool:
     return True
 
 
-def _inspect_image(name: str, part: bytes, result: Inspection) -> None:
+def _inspect_image(name: str, part: bytes, result: Inspection,
+                   budget: PixelBudget) -> None:
     found = containers.residuals(part)
     if found is None:
         result.unchecked.append(f"Embedded image {name} (structure not "
@@ -1083,7 +1110,7 @@ def _inspect_image(name: str, part: bytes, result: Inspection) -> None:
     if found:
         result.findings.append(f"Embedded image {name}: "
                                f"{_listing(found)}")
-    if not _decodes(part):
+    if not _decodes(part, budget):
         result.unchecked.append(f"Embedded image {name} (could not be "
                                 f"decoded within the size limits; not "
                                 f"verified)")
@@ -1102,6 +1129,7 @@ def inspect_office(data: bytes) -> Inspection:
     result = Inspection()
     counts: Counter[str] = Counter()
     people: set[tuple[str, str]] = set()
+    budget = PixelBudget()
     for info in zf.infolist():
         if info.is_dir():
             continue
@@ -1130,7 +1158,7 @@ def inspect_office(data: bytes) -> Inspection:
             if not custom_data:
                 _inspect_xml(name, part, kind, result, counts, people)
         elif kind == "image":
-            _inspect_image(name, part, result)
+            _inspect_image(name, part, result, budget)
         elif kind == "other-image":
             fmt = PurePosixPath(name).suffix[1:].upper()
             result.unchecked.append(f"Embedded {fmt} image {name} (format "
@@ -1178,10 +1206,12 @@ def inspect_office(data: bytes) -> Inspection:
     return result
 
 
-def rebuild_image_bytes(data: bytes) -> bytes:
+def rebuild_image_bytes(data: bytes, budget: PixelBudget) -> bytes:
     with Image.open(io.BytesIO(data),
                     formats=containers.IMAGE_FORMATS) as im:
         fmt = (im.format or "").lower()
+        budget.spend(im, getattr(im, "n_frames", 1)
+                     if fmt in ("gif", "webp") else 1)
     fmt = "jpeg" if fmt == "mpo" else fmt
     if fmt not in clean_image.EXT:
         return data
@@ -1254,20 +1284,23 @@ def _remove(el: etree._Element) -> None:
     parent = el.getparent()
     parent.remove(el)
     wrapper = parent.getparent()
-    if (len(parent) == 0 and parent.tag == f"{{{NS_MC}}}Choice"
-            and wrapper is not None and len(wrapper) == 1
+    # len() counts every child, which is slow for each removed element
+    if (parent.tag == f"{{{NS_MC}}}Choice"
+            and next(iter(parent), None) is None
+            and wrapper is not None and wrapper[0] is wrapper[-1]
             and wrapper.getparent() is not None):
         wrapper.getparent().remove(wrapper)
 
 
 def _clean_note_prefix(note: etree._Element, tag: str,
-                       authors: list[str]) -> bool:
+                       authors: dict[str, int], lengths: set[int]) -> bool:
     first = next(note.iter(tag), None)
     text = "" if first is None else first.text or ""
-    name = next((a for a in authors if a not in ANONYMOUS
-                 and text.startswith(f"{a}:")), None)
-    if name is None:
+    names = [text[:end] for end, ch in enumerate(text)
+             if ch == ":" and end in lengths and text[:end] in authors]
+    if not names:
         return False
+    name = min(names, key=authors.__getitem__)
     first.text = "Author" + text[len(name):]
     return True
 
@@ -1277,7 +1310,8 @@ def _clean_xml(data: bytes, role: str) -> bytes:
     root = tree.getroot()
     changed |= _strip_notes(root)
     drop = []
-    authors: list[str] = []
+    authors: dict[str, int] = {}
+    lengths: set[int] = set()
     views = people = 0
     for el in root.iter():
         if not isinstance(el.tag, str):
@@ -1287,14 +1321,18 @@ def _clean_xml(data: bytes, role: str) -> bytes:
             drop.append(el)
             continue
         if local == "author" and ns in NS_SS and len(el) == 0:
-            authors.append((el.text or "").strip())
-            if authors[-1] and not THREAD_AUTHOR_RE.fullmatch(authors[-1]):
+            author = (el.text or "").strip()
+            if author not in ANONYMOUS:
+                authors.setdefault(author, len(authors))
+                lengths.add(len(author))
+            if author and not THREAD_AUTHOR_RE.fullmatch(author):
                 people += 1
                 new = "Author" if people == 1 else f"Author {people}"
                 changed |= el.text != new
                 el.text = new
         if local == "comment" and ns in NS_SS:
-            changed |= _clean_note_prefix(el, f"{{{ns}}}t", authors)
+            changed |= _clean_note_prefix(el, f"{{{ns}}}t", authors,
+                                          lengths)
         if _is_view(ns, local):
             views += 1
             changed |= el.get("name") != f"View {views}"
@@ -1371,7 +1409,7 @@ def _drop_part_refs(data: bytes, dropped: set[str]) -> bytes:
 
 
 def _clean_part(name: str, kind: str, data: bytes, linked: set[str],
-                notes: list[str]) -> bytes:
+                notes: list[str], budget: PixelBudget) -> bytes:
     if _is_custom_data(name, kind, linked) or _part_name(name) == LABEL_PART:
         return data
     if kind == "core":
@@ -1389,7 +1427,7 @@ def _clean_part(name: str, kind: str, data: bytes, linked: set[str],
         if stripped is not None:
             return stripped
         try:
-            return rebuild_image_bytes(data)
+            return rebuild_image_bytes(data, budget)
         except (OSError, ValueError, SyntaxError, EOFError,
                 Image.DecompressionBombError) as e:
             notes.append(f"{REBUILD_FAILED} {name}: {e}")
@@ -1407,6 +1445,7 @@ def clean_office(data: bytes) -> tuple[bytes, list[str]]:
                | _linked_parts(zf, "/revisionInfo") | _printer_parts(zf))
     notes: list[str] = []
     signed = False
+    budget = PixelBudget()
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
         for info in zf.infolist():
@@ -1422,7 +1461,8 @@ def clean_office(data: bytes) -> tuple[bytes, list[str]]:
             data = zf.read(info)
             kind = _part_kind(name, roles.get(lower), ctypes.get(name, ""),
                               data)
-            part = _clean_part(name, kind, data, linked, notes)
+            part = _clean_part(name, kind, data, linked, notes,
+                               budget)
             if lower in ("_rels/.rels", "[content_types].xml"):
                 part = _drop_part_refs(part, dropped)
             entry = zipfile.ZipInfo(info.filename, ZIP_EPOCH)

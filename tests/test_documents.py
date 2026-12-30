@@ -1104,7 +1104,7 @@ def test_office_gif_with_broken_later_frame_is_not_verified() -> None:
 
 def test_office_image_end_of_file_error_is_reported(
         monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail(data: bytes) -> bytes:
+    def fail(*_: object) -> bytes:
         raise EOFError("failed to decode next frame in WebP file")
 
     monkeypatch.setattr(documents, "rebuild_image_bytes", fail)

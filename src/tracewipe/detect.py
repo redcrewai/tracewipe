@@ -977,6 +977,10 @@ def analyse(path: Path, repo: ModuleType | None, synthid_dir: str | None,
     data = path.read_bytes()
     rep: dict[str, Any] = {"path": str(path), "bytes": len(data),
                            "file_sha256": hashlib.sha256(data).hexdigest()}
+    try:
+        containers.check_pages(data)
+    except ValueError as e:
+        return rep | {"provenance": None, "error": str(e)}
     rep["provenance"] = (_provenance(path, data, repo, synthid_dir,
                                      use_tools) if repo else None)
     try:

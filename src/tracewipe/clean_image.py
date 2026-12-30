@@ -166,6 +166,7 @@ def rebuild(src: Path, dst: Path, fmt: str, quality: int) -> list[str]:
     notes: list[str] = []
     animated_out = fmt in ("gif", "webp")
     marked = False
+    containers.check_pages(src.read_bytes())
     with Image.open(src,
                     formats=containers.IMAGE_FORMATS) as im:
         try:

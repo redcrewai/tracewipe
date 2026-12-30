@@ -1,6 +1,7 @@
 import base64
 import binascii
 import importlib
+import itertools
 import re
 import sys
 from collections.abc import Iterator
@@ -14,6 +15,7 @@ SPACE = b" \t\r\n"
 BEFORE_ROOT = SPACE + b"\xef\xbb\xbf\xfe\xff\x00"
 CHUNK = 65536
 MAX_DEPTH = 1000
+MAX_OUTSIDE = 10_000
 SHOWN_NAMES = 12
 SVG_NS = "http://www.w3.org/2000/svg"
 METADATA_NS = {"http://www.w3.org/1999/02/22-rdf-syntax-ns#",
@@ -94,6 +96,13 @@ def parse(data: bytes) -> etree._ElementTree:
         raise ValueError(f"not a valid SVG: {e}") from e
     if etree.QName(tree.getroot()).localname != "svg":
         raise ValueError("not a valid SVG: the root element is not <svg>")
+    root = tree.getroot()
+    outside = itertools.chain(root.itersiblings(preceding=True),
+                              root.itersiblings())
+    if next(itertools.islice(outside, MAX_OUTSIDE, None), None) is not None:
+        raise ValueError(f"SVG has too many comments and processing "
+                         f"instructions outside the drawing (limit "
+                         f"{MAX_OUTSIDE:,})")
     depth = 0
     for event, _ in etree.iterwalk(tree, events=("start", "end")):
         depth += 1 if event == "start" else -1
@@ -310,13 +319,15 @@ def _check_embedded(text: bytes, result: documents.Inspection) -> None:
 
 
 def _clean_embedded(text: bytes, notes: list[str]) -> bytes:
+    budget = documents.PixelBudget()
+
     def rebuilt(match: re.Match[bytes]) -> bytes:
         image = _decode(match[1])
         if not image or not containers.residuals(image):
             return match[0]
         try:
             new = (documents.lossless_jpeg(image)
-                   or documents.rebuild_image_bytes(image))
+                   or documents.rebuild_image_bytes(image, budget))
         except (OSError, ValueError, SyntaxError, EOFError,
                 Image.DecompressionBombError) as e:
             notes.append(f"{documents.REBUILD_FAILED}: {e}")
@@ -419,8 +430,8 @@ def clean(repo: ModuleType | None, data: bytes) -> tuple[bytes, list[str]]:
               and ";base64" in value.partition(",")[0].lower()):
             el.attrib[key] = "".join(value.split())
     etree.cleanup_namespaces(tree, keep_ns_prefixes=list({
-        prefix for el in tree.iter(etree.Element)
-        for prefix, uri in el.nsmap.items()
+        prefix for _, (prefix, uri) in etree.iterwalk(
+            tree, events=("start-ns",))
         if prefix and uri not in METADATA_NS}))
     if tree.docinfo.doctype:
         tree.docinfo.clear()

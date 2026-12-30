@@ -9,6 +9,7 @@ PNG_KEEP = {b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"gAMA", b"cHRM",
             b"cICP"}
 SIGNATURES = (b"\xff\xd8", PNG_SIGNATURE, b"GIF8", b"RIFF", b"II*\x00",
               b"MM\x00*", b"BM")
+MAX_PAGES = 2000
 WEBP_KEEP = {b"VP8 ", b"VP8L", b"VP8X", b"ALPH", b"ANIM", b"ANMF"}
 WEBP_FRAME_KEEP = {b"VP8 ", b"VP8L", b"ALPH"}
 WEBP_FIXED_SIZES = {b"VP8X": 10, b"ANIM": 6}
@@ -435,6 +436,28 @@ def _tiff_stray(gap: bytes) -> int:
     return len(gap) - gap.count(0)
 
 
+def check_pages(data: bytes) -> None:
+    order = {b"II": "<", b"MM": ">"}.get(data[:2])
+    if order is None or not {42, 43} & set(data[2:4]):
+        return
+    seen: set[int] = set()
+    count, link, start, entry = (("Q", "Q", 8, 20) if data[2:3] == b"+"
+                                 else ("H", "I", 4, 12))
+    head, tail = struct.calcsize(count), struct.calcsize(link)
+    offset = struct.unpack_from(order + link, data.ljust(16, b"\0"),
+                                start)[0]
+    while 0 < offset <= len(data) - head and offset not in seen:
+        seen.add(offset)
+        if len(seen) > MAX_PAGES:
+            raise ValueError(f"TIFF image has too many pages (limit "
+                             f"{MAX_PAGES:,})")
+        end = offset + head + entry * struct.unpack_from(
+            order + count, data, offset)[0]
+        if end > len(data) - tail:
+            return
+        offset = struct.unpack_from(order + link, data, end)[0]
+
+
 def tiff_residuals(data: bytes) -> list[str] | None:
     tags: dict[int, None] = {}
     try:
@@ -442,6 +465,7 @@ def tiff_residuals(data: bytes) -> list[str] | None:
                         formats=IMAGE_FORMATS) as im:
             if im.format != "TIFF":
                 return None
+            check_pages(data)
             for frame in range(getattr(im, "n_frames", 1)):
                 im.seek(frame)
                 tags |= dict.fromkeys(im.tag_v2.keys())

@@ -382,7 +382,7 @@ def test_text_after_facts_match_the_rescan(engine: pipeline.Engine) -> None:
 def test_embedded_image_rebuild_failure_is_not_clean(
         engine: pipeline.Engine, tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail(data: bytes) -> bytes:
+    def fail(*_: object) -> bytes:
         raise OSError("simulated rebuild failure")
 
     monkeypatch.setattr(pipeline.documents, "rebuild_image_bytes", fail)

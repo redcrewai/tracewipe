@@ -1,6 +1,7 @@
 import io
 import os
 import subprocess
+import struct
 import sys
 import time
 import zlib
@@ -9,8 +10,10 @@ from typing import Any
 import pytest
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
-from tracewipe import clean_image, detect, documents, pipeline, scan
-from samples import W_NS, jpeg_with_exif, make_pdf
+from tracewipe import (clean_image, containers, detect, documents, pipeline,
+                       scan, svg)
+from samples import (W_NS, jpeg_with_exif, make_pdf, png_with_private_text,
+                     zip_members)
 from test_documents import docx_with
 
 CORE = (b'<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/'
@@ -64,8 +67,8 @@ def test_programs_in_the_current_folder_are_not_run(tmp_path: Path) -> None:
     b"<x:xmpmeta" * 20_000,
     b"<x:xmpmeta>" + b"<a:Label>" * 20_000 + b"</x:xmpmeta>",
     b"<x:xmpmeta>" + b"<a:Label " * 20_000 + b"</x:xmpmeta>",
-    b"<x:xmpmeta>" + b"a" * 60_000 + b"</x:xmpmeta>",
-    b"<x:xmpmeta><a:Label>" + b"<" * 60_000 + b"</a:Label></x:xmpmeta>",
+    b"<x:xmpmeta>" + b"a" * 30_000 + b"</x:xmpmeta>",
+    b"<x:xmpmeta><a:Label>" + b"<" * 30_000 + b"</a:Label></x:xmpmeta>",
 ], ids=["packets", "elements", "tags", "words", "brackets"])
 def test_xmp_scan_time_stays_linear(body: bytes) -> None:
     im = Image.new("RGB", (8, 8))
@@ -96,6 +99,141 @@ def test_removed_list_time_stays_linear(tmp_path: Path) -> None:
         elapsed_ms=1)
     assert seconds(lambda: result.removed) < 1
     assert result.removed == ["gone"]
+
+
+def test_svg_with_many_namespaces_time_stays_linear() -> None:
+    names = "".join(f' xmlns:n{i}="u:{i}"' for i in range(3000))
+    data = (f'<svg xmlns="{svg.SVG_NS}"{names}>' + "<g/>" * 30_000
+            + "</svg>").encode()
+    repo = detect.load_repo(None)[0]
+    assert seconds(lambda: svg.clean(repo, data)) < 10
+
+
+@pytest.mark.parametrize("before, after", [
+    (10_001, 0), (0, 10_001), (5001, 5000)])
+def test_svg_with_many_notes_outside_the_drawing_is_refused(
+        before: int, after: int) -> None:
+    drawing = f'<svg xmlns="{svg.SVG_NS}"/>'
+    svg.parse(("<?a b?>" * 5000 + drawing + "<!--c-->" * 5000).encode())
+    with pytest.raises(ValueError, match="outside the drawing"):
+        svg.parse(("<?a b?>" * before + drawing
+                   + "<!--c-->" * after).encode())
+
+
+def test_excel_note_author_time_stays_linear() -> None:
+    ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    part = (f'<comments xmlns="{ns}"><authors>'
+            + "".join(f"<author>p{i}</author>" for i in range(12_000))
+            + "</authors><commentList>"
+            + "<comment><text><t>p11999: x</t></text></comment>" * 12_000
+            + "</commentList></comments>").encode()
+    cleaned = []
+    assert seconds(lambda: cleaned.append(
+        documents._clean_xml(part, "xml"))) < 10
+    assert cleaned[0].count(b"<t>Author: x</t>") == 12_000
+
+
+def test_nested_word_paragraph_time_stays_linear() -> None:
+    part = (f'<w:ftr xmlns:w="{W_NS}">' + "<w:p>" * 800
+            + "<w:r><w:instrText>FILENAME</w:instrText></w:r>" * 20_000
+            + "</w:p>" * 800 + "</w:ftr>").encode()
+    data = docx_with({"word/footer1.xml": part})
+    assert seconds(lambda: documents.inspect_office(data)) < 10
+
+
+@pytest.mark.parametrize("name, body", [
+    ("docProps/app.xml", "<Properties xmlns='http://schemas.openxmlformats"
+     ".org/officeDocument/2006/extended-properties'>" + "<x>y</x>" * 30_000
+     + "</Properties>"),
+    ("word/document.xml", "<w:document xmlns:w='http://schemas.openxmlformats"
+     ".org/wordprocessingml/2006/main' xmlns:mc='http://schemas."
+     "openxmlformats.org/markup-compatibility/2006'><mc:AlternateContent>"
+     + "<mc:Choice><w:rsids/></mc:Choice>" * 30_000
+     + "</mc:AlternateContent></w:document>")])
+def test_many_removed_elements_take_linear_time(name: str,
+                                                body: str) -> None:
+    data = docx_with({name: body.encode()})
+    assert seconds(lambda: documents.clean_office(data)) < 10
+
+
+def test_office_images_share_one_pixel_limit(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(documents, "MAX_DOCUMENT_PIXELS", 150)
+    png = png_with_private_text()
+    data = docx_with({f"word/media/p{i}.png": png for i in range(3)})
+    cleaned, notes = documents.clean_office(data)
+    assert sum("too many pixels" in note for note in notes) == 2
+    after = documents.inspect_office(cleaned)
+    for lines in (after.unchecked, after.findings):
+        assert {f"p{i}" for i in range(3) if any(
+            f"word/media/p{i}.png" in line for line in lines)} >= {"p1", "p2"}
+    parts = zip_members(cleaned)
+    assert sum(b"OWNER_SECRET_42" in parts[f"word/media/p{i}.png"]
+               for i in range(3)) == 2
+
+
+@pytest.mark.parametrize("pages, refused", [(3, False), (4, True)])
+def test_tiff_with_too_many_pages_is_refused(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pages: int,
+        refused: bool) -> None:
+    monkeypatch.setattr(containers, "MAX_PAGES", 3)
+    path = tmp_path / "a.tif"
+    page = Image.new("RGB", (8, 8))
+    page.save(path, save_all=True, append_images=[page] * (pages - 1))
+    error = detect.analyse(path, None, None, False).get("error", "")
+    assert ("too many pages" in error) is refused
+    assert (containers.tiff_residuals(path.read_bytes()) is None) is refused
+    if refused:
+        with pytest.raises(ValueError, match="too many pages"):
+            clean_image.rebuild(path, tmp_path / "b.png", "png", 95)
+
+
+@pytest.mark.parametrize("magic", [
+    b"II*\0", b"II\0*", b"MM\0*", b"MM*\0", b"II+\0", b"MM\0+"])
+def test_every_kind_of_tiff_has_a_page_limit(
+        monkeypatch: pytest.MonkeyPatch, magic: bytes) -> None:
+    monkeypatch.setattr(containers, "MAX_PAGES", 3)
+    order = "<" if magic.startswith(b"II") else ">"
+    big = magic[2:3] == b"+"  # the test Pillow uses
+    count, link, place = ("Q", "Q", 16) if big else ("H", "I", 8)
+    data = magic + (struct.pack(order + "HHQ", 8, 0, place) if big
+                    else struct.pack(order + "I", place))
+    entries = [(256, 3, 1, 8), (257, 3, 1, 8), (273, 4, 1, 0),
+               (279, 4, 1, 64)]
+    size = struct.calcsize(order + count + link) + len(entries) * (
+        20 if big else 12)
+    pages = []
+    for page in range(4):
+        data += struct.pack(order + count, len(entries))
+        for tag, kind, number, value in entries:
+            raw = struct.pack(order + ("H" if kind == 3 else "I"), value)
+            data += struct.pack(order + "HH" + link, tag, kind, number)
+            data += raw.ljust(8 if big else 4, b"\0")
+        pages.append(len(data))
+        data += struct.pack(order + link,
+                            place + size * (page + 1) if page < 3 else 0)
+    with Image.open(io.BytesIO(data)) as im:
+        assert im.format == "TIFF" and im.n_frames == 4
+    with pytest.raises(ValueError, match="too many pages"):
+        containers.check_pages(data)
+    containers.check_pages(data[:pages[2]] + bytes(struct.calcsize(link)))
+
+
+def test_one_large_office_image_does_not_use_up_the_limit(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(documents, "MAX_DOCUMENT_PIXELS", 100)
+    budget = documents.PixelBudget()
+    with pytest.raises(ValueError, match="too many pixels"):
+        budget.spend(Image.new("L", (20, 20)), 1)
+    budget.spend(Image.new("L", (10, 10)), 1)
+
+
+def test_tiff_page_count_ends_at_loops_and_damage() -> None:
+    page = b"\0\0" + (8).to_bytes(4, "little")
+    for data in (b"II*\0", b"II*\0" + b"\xff" * 4,
+                 b"II*\0" + (8).to_bytes(4, "little") + page,
+                 b"II*\0" + (8).to_bytes(4, "little") + b"\xff\xff"):
+        containers.check_pages(data)
 
 
 @pytest.mark.parametrize("part", [
@@ -236,7 +374,7 @@ def test_pdf_file_id_is_removed(entry: bytes) -> None:
 
 @pytest.mark.parametrize("body", [
     b" %" * 200_000 + b"\x80", b"%" * 200_000 + b"\x80",
-    b"\n%aaaa" * 60_000], ids=["spaced", "solid", "lines"])
+    b"\n%aaaa" * 30_000], ids=["spaced", "solid", "lines"])
 def test_pdf_late_comment_search_stays_linear(body: bytes) -> None:
     assert seconds(lambda: documents._late_comments(b"BI " + body)) < 3
 

@@ -124,6 +124,9 @@ Legacy Office formats (`.doc`, `.xls`, `.ppt`), RTF files, encrypted or rights-p
 | Text length | 2,000,000 characters |
 | Image size | 100,000,000 pixels per frame |
 | Animation | 1,000 frames and 400,000,000 decoded pixels in total |
+| TIFF pages | 2,000 |
+| Images in one Office document | 2,000,000,000 decoded pixels in total. Images over the limit are reported as not checked. |
+| SVG comments and processing instructions outside the drawing | 10,000 |
 | Stable Diffusion watermark check | The first frame and up to 100,000,000 pixels in later frames, counting at least 65,536 for each frame. The rest is reported as not checked. |
 | Office archives | 10,000 entries and 512 MB uncompressed |
 | Office XML parts | 10,000,000 elements and attributes per part |
